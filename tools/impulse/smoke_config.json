@@ -1,0 +1,23 @@
+{
+  "start": "2024-10-10",
+  "split": "2024-11-10",
+  "end": "2024-12-09",
+  "lookback": 20,
+  "min_daily_turnover": 50000000,
+  "impulse_pct": 0.03,
+  "relative_volume": 3.0,
+  "pause_minutes": 3,
+  "max_pause_range": 0.01,
+  "max_pullback": 0.015,
+  "max_entry_gap": 0.003,
+  "min_stop_pct": 0.004,
+  "max_stop_pct": 0.02,
+  "target_pct": 0.02,
+  "max_hold_minutes": 30,
+  "session_start": "10:00",
+  "entry_cutoff": "17:45",
+  "flatten_at": "18:30",
+  "fee_per_side": 0.003,
+  "spread_bps": 20,
+  "slippage_bps_per_side": 10
+}
