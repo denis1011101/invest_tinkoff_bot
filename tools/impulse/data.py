@@ -9,6 +9,22 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 BASE = "https://iss.moex.com/iss/"
+SESSION_POLICY = "sber_hourly_evening_v1"
+
+
+def classify_sessions(hourly):
+    """Retrospective session proxy: SBER trades in a bar starting at/after 19:00.
+
+    Missing dates remain unknown, not non-regular. Exchange-local timestamps.
+    This is not a schedule known before the day's entries.
+    """
+    sessions = {}
+    for bar in hourly:
+        if bar["volume"] <= 0:
+            continue
+        day = bar["begin"][:10]
+        sessions[day] = sessions.get(day, False) or bar["begin"][11:16] >= "19:00"
+    return sessions
 
 
 class ISS:
@@ -73,6 +89,20 @@ class ISS:
                                 "securities")
             return sorted({r["SECID"] for r in listed if r["SECID"] in shares})
         return self.cached("universe.json.gz", fetch)
+
+    def session_calendar(self, start, end):
+        # Read source even with a derived-cache hit so both checksums are audited.
+        hourly = self.candles("SBER", start, end, 60)
+        if not hourly:
+            raise ValueError("SBER hourly session calendar is empty")
+        source_hash = hashlib.sha256(json.dumps(hourly, sort_keys=True).encode()).hexdigest()
+        name = f"sessions/{SESSION_POLICY}_{start}_{end}_{source_hash}.json.gz"
+        rows = self.cached(name, lambda: [
+            {"date": day, "regular": regular}
+            for day, regular in sorted(classify_sessions(hourly).items())])
+        if not rows:
+            raise ValueError("SBER hourly session calendar has no traded bars")
+        return {row["date"]: row["regular"] for row in rows}
 
     def candles(self, ticker, start, end, interval):
         name = f"{ticker}/{interval}_{start}_{end}.json.gz"

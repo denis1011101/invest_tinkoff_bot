@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from data import ISS
+from data import ISS, SESSION_POLICY, classify_sessions
 from model import exit_trade, signal, summarize, volume_at, volume_curve
 from run import candidate_days, main, validate
 
@@ -36,6 +36,11 @@ def setup_signal():
             bar(4, 104, 105, 103.9, 104.8, 1000),
             bar(5, 104.8, 105, 104.5, 104.9, 1000)]
     return cfg, history, rows
+
+
+def ordinary_fixture(rows):
+    """Synthetic default; exceptional dates are explicitly overridden in tests."""
+    return {b["begin"][:10]: datetime.fromisoformat(b["begin"]).weekday() < 5 for b in rows}
 
 
 class SignalTests(unittest.TestCase):
@@ -153,33 +158,33 @@ class DataTests(unittest.TestCase):
         cfg = {**CFG, "lookback": 2, "min_daily_turnover": 100000}
         rows = [bar(0, day=f"2024-10-{d:02d}") for d in (8, 9, 10)]
         rows[-1].update(high=110, value=1e12)
-        self.assertEqual(list(candidate_days(rows, cfg, "2024-10-10", "2024-10-10")), [])
+        self.assertEqual(list(candidate_days(rows, cfg, "2024-10-10", "2024-10-10", ordinary_fixture(rows))), [])
         rows[0]["value"] = rows[1]["value"] = 100000
-        self.assertEqual(len(list(candidate_days(rows, cfg, "2024-10-10", "2024-10-10"))), 1)
+        self.assertEqual(len(list(candidate_days(rows, cfg, "2024-10-10", "2024-10-10", ordinary_fixture(rows)))), 1)
 
     def test_config_rejects_negative_costs(self):
         with self.assertRaises(ValueError):
             validate({**CFG, "spread_bps": -1})
 
 
-class WeekdayTests(unittest.TestCase):
+class SessionCalendarTests(unittest.TestCase):
     def daily_rows(self):
         return [bar(0, h=110, volume=10000, day=d) for d in
                 ("2025-02-27", "2025-02-28", "2025-03-01", "2025-03-02", "2025-03-03")]
 
-    def test_weekends_never_become_candidates_and_original_index_is_kept(self):
+    def test_non_regular_weekends_are_excluded_and_original_index_is_kept(self):
         cfg = {**CFG, "lookback": 2, "min_daily_turnover": 1}
         daily = self.daily_rows()
-        candidates = list(candidate_days(daily, cfg, "2025-03-01", "2025-03-03"))
+        candidates = list(candidate_days(daily, cfg, "2025-03-01", "2025-03-03", ordinary_fixture(daily)))
         self.assertEqual([i for i, _ in candidates], [4])
         self.assertEqual(daily[candidates[0][0]]["begin"][:10], "2025-03-03")
 
-    def test_lookback_contains_twenty_weekdays_not_twenty_mixed_sessions(self):
+    def test_lookback_contains_twenty_regular_not_twenty_mixed_sessions(self):
         first = datetime(2025, 2, 3)
         daily = [bar(0, h=110, volume=10000,
                      day=(first + timedelta(days=i)).date().isoformat()) for i in range(29)]
         cfg = {**CFG, "min_daily_turnover": 1}
-        [(index, past)] = candidate_days(daily, cfg, "2025-03-03", "2025-03-03")
+        [(index, past)] = candidate_days(daily, cfg, "2025-03-03", "2025-03-03", ordinary_fixture(daily))
         self.assertEqual(index, 28)
         self.assertEqual(len(past), 20)
         self.assertEqual(past[0]["begin"][:10], "2025-02-03")
@@ -191,7 +196,7 @@ class WeekdayTests(unittest.TestCase):
         daily = self.daily_rows()
         for b, value in zip(daily, (200, 200, 1, 1, 1000000)):
             b["value"] = value
-        self.assertEqual([i for i, _ in candidate_days(daily, cfg, "2025-03-03", "2025-03-03")], [4])
+        self.assertEqual([i for i, _ in candidate_days(daily, cfg, "2025-03-03", "2025-03-03", ordinary_fixture(daily))], [4])
 
     def test_low_weekend_volume_does_not_create_false_rvol_signal(self):
         cfg, _, rows = setup_signal()
@@ -205,7 +210,7 @@ class WeekdayTests(unittest.TestCase):
                 b[key] = "2025-03-03" + b[key][10:]
         # Demonstrate that using the weekend baseline would create a false entry.
         self.assertIsNotNone(signal(rows, [minutes["2025-03-01"], minutes["2025-03-02"]], cfg))
-        [(_, past)] = candidate_days(daily, cfg, "2025-03-03", "2025-03-03")
+        [(_, past)] = candidate_days(daily, cfg, "2025-03-03", "2025-03-03", ordinary_fixture(daily))
         self.assertIsNone(signal(rows, [minutes[b["begin"][:10]] for b in past], cfg))
 
     def test_unresolved_friday_trade_can_exit_on_saturday(self):
@@ -230,6 +235,7 @@ class WeekdayTests(unittest.TestCase):
                     "--out", str(root), "--tickers", "X"]
             with patch("sys.argv", argv), patch("sys.stdout", new_callable=io.StringIO), \
                     patch.object(ISS, "candles", side_effect=candles), \
+                    patch.object(ISS, "session_calendar", return_value=ordinary_fixture(daily)), \
                     patch("run.signal", return_value=entry):
                 main()
             trades = json.loads((root / "train_trades.json").read_text())
@@ -239,19 +245,67 @@ class WeekdayTests(unittest.TestCase):
                 self.assertEqual(scenario[0]["reason"], "stop_gap")
                 self.assertTrue(scenario[0]["carried_overnight"])
 
+    def test_working_saturday_is_regular_and_can_enter_and_normalize(self):
+        dates = ("2024-10-31", "2024-11-01", "2024-11-02", "2024-11-04")
+        daily = [bar(0, h=110, day=d) for d in dates]
+        calendar = classify_sessions([bar(540, day=d) for d in dates])  # 19:00 inclusive
+        self.assertTrue(calendar["2024-11-02"])
+        cfg = {**CFG, "lookback": 2, "min_daily_turnover": 1}
+        candidates = list(candidate_days(daily, cfg, dates[0], dates[-1], calendar))
+        self.assertEqual([i for i, _ in candidates], [2, 3])
+        self.assertEqual([b["begin"][:10] for b in candidates[-1][1]], ["2024-11-01", "2024-11-02"])
+
+    def test_weekday_holiday_is_excluded_from_entries_turnover_and_rvol_history(self):
+        dates = ("2026-04-29", "2026-04-30", "2026-05-01", "2026-05-04")
+        daily = [bar(0, h=110, day=d) for d in dates]
+        daily[2]["value"] = 1
+        hourly = [bar(480 if d == "2026-05-01" else 540, day=d) for d in dates]
+        calendar = classify_sessions(hourly)
+        self.assertFalse(calendar["2026-05-01"])
+        cfg = {**CFG, "lookback": 2, "min_daily_turnover": 9000}
+        candidates = list(candidate_days(daily, cfg, dates[0], dates[-1], calendar))
+        self.assertEqual([i for i, _ in candidates], [3])
+        self.assertEqual([b["begin"][:10] for b in candidates[0][1]], ["2026-04-29", "2026-04-30"])
+
+    def test_classifier_uses_bar_start_and_actual_trades(self):
+        rows = [bar(480, day="2026-05-01"), bar(540, volume=0, day="2026-05-01")]
+        rows[0]["end"] = "2026-05-01 19:00:00"
+        self.assertEqual(classify_sessions(rows), {"2026-05-01": False})
+        self.assertEqual(classify_sessions([]), {})
+
+    def test_calendar_and_hourly_source_are_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iss = ISS(tmp)
+            with patch.object(iss, "pages", return_value=[bar(540, day="2024-11-02")]) as pages:
+                self.assertEqual(iss.session_calendar("2024-11-02", "2024-11-02"), {"2024-11-02": True})
+                self.assertEqual(iss.session_calendar("2024-11-02", "2024-11-02"), {"2024-11-02": True})
+                pages.assert_called_once()
+            self.assertEqual(len(iss.inputs), 2)
+
+    def test_unknown_calendar_day_has_no_weekday_fallback(self):
+        daily = self.daily_rows()
+        calendar = ordinary_fixture(daily)
+        del calendar["2025-03-03"]
+        cfg = {**CFG, "lookback": 2, "min_daily_turnover": 1}
+        self.assertEqual(list(candidate_days(daily, cfg, "2025-03-03", "2025-03-03", calendar)), [])
+
 
 class PhaseTests(unittest.TestCase):
-    def run_phase(self, root, phase="train", extra=(), failure=False):
+    def run_phase(self, root, phase="train", extra=(), failure=False, calendar_rows=None, daily_rows=None):
         cfg_path = root / "config.json"
         if not cfg_path.exists():
             cfg_path.write_text(json.dumps(CFG))
         argv = ["run.py", "--config", str(cfg_path), "--out", str(root / "out"),
                 "--cache", str(root / "cache"), "--tickers", "X", "--phase", phase, *extra]
         with patch("sys.argv", argv), patch("sys.stdout", new_callable=io.StringIO), \
-                patch.object(ISS, "candles", return_value=[]) as candles:
+                patch.object(ISS, "candles", return_value=daily_rows or []) as candles, \
+                patch.object(ISS, "session_calendar", return_value=(
+                    {"2024-10-10": True} if calendar_rows is None else calendar_rows)) as calendar:
             if failure:
                 candles.side_effect = OSError("download interrupted")
             main()
+            self.assertEqual(calendar.call_args.args[1],
+                             "2025-10-09" if phase == "train" else "2026-10-09")
             return candles.call_args_list
 
     def test_training_does_not_request_holdout_dates_and_freezes(self):
@@ -280,6 +334,47 @@ class PhaseTests(unittest.TestCase):
             report = json.loads((root / "out/train_report.json").read_text())
             self.assertEqual(report["status"], "incomplete")
             self.assertEqual(report["errors"][0]["ticker"], "X")
+
+    def test_report_lists_both_kinds_of_calendar_disagreement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.run_phase(root, calendar_rows={"2024-11-02": True, "2024-10-11": False})
+            report = json.loads((root / "out/train_report.json").read_text())
+            self.assertEqual(report["session_policy"], SESSION_POLICY)
+            self.assertEqual(report["session_calendar"]["weekday_disagreements"], [
+                {"date": "2024-10-11", "weekday": 4, "weekday_regular": True, "calendar_regular": False},
+                {"date": "2024-11-02", "weekday": 5, "weekday_regular": False, "calendar_regular": True}])
+
+    def test_unknown_calendar_dates_mark_report_incomplete_and_prevent_freeze(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(SystemExit):
+                self.run_phase(root, extra=("--freeze",), daily_rows=[bar(0, day="2024-10-11")])
+            report = json.loads((root / "out/train_report.json").read_text())
+            self.assertEqual(report["status"], "incomplete")
+            self.assertEqual(report["coverage"][0]["missing_calendar_days"], ["2024-10-11"])
+            self.assertFalse((root / "out/frozen.json").exists())
+
+    def test_empty_calendar_stops_scan_and_prevents_freeze(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(SystemExit):
+                self.run_phase(root, extra=("--freeze",), calendar_rows={})
+            report = json.loads((root / "out/train_report.json").read_text())
+            self.assertEqual(report["status"], "incomplete")
+            self.assertEqual(report["coverage"], [])
+            self.assertEqual(report["errors"][0]["scope"], "session_calendar")
+
+    def test_holdout_rejects_freeze_from_old_session_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.run_phase(root, extra=("--freeze",))
+            path = root / "out/frozen.json"
+            frozen = json.loads(path.read_text())
+            del frozen["session_policy"]
+            path.write_text(json.dumps(frozen))
+            with patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+                self.run_phase(root, phase="holdout")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
-"""Long-only signal experiment. All decisions use completed minute candles.
+"""Long-only intraday signals use completed minute candles.
+
+The separate retrospective session-selection policy lives in run.py.
 
 Returns are per equal-notional signal, NOT returns on a funded portfolio.
 """

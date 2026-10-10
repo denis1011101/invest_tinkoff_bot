@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from statistics import mean
 
-from data import ISS
+from data import ISS, SESSION_POLICY
 from model import exit_trade, signal, summarize
 
 HERE = Path(__file__).resolve().parent
@@ -42,25 +42,26 @@ def validate(cfg):
         raise ValueError("Invalid costs / stop bounds")
 
 
-def candidate_days(daily, cfg, start, end):
+def candidate_days(daily, cfg, start, end, calendar):
     """Broad data-download filter, not a signal; uses no future daily liquidity.
 
     high/low >= 1+impulse is NECESSARY for an intraday rise from any session
     opening price. It is deliberately broader than the actual signal. Daily
     range is used only to save downloads, never as an entry feature.
 
-    Entry candidates and both turnover/RVOL baselines use weekdays only.
+    Entry candidates and both turnover/RVOL baselines use regular sessions from
+    the retrospective SBER evening calendar, not the day of the week.
     Preserve indices into the original daily series: an existing position may
     still exit during weekend trading after a Friday halt.
     """
     n = cfg["lookback"]
-    weekdays = [(i, b) for i, b in enumerate(daily)
-                if date.fromisoformat(b["begin"][:10]).weekday() < 5]
-    for position in range(n, len(weekdays)):
-        i, b = weekdays[position]
+    regular = [(i, b) for i, b in enumerate(daily)
+               if calendar.get(b["begin"][:10]) is True]
+    for position in range(n, len(regular)):
+        i, b = regular[position]
         if not start <= b["begin"][:10] <= end:
             continue
-        past = [previous for _, previous in weekdays[position - n:position]]
+        past = [previous for _, previous in regular[position - n:position]]
         if mean(p["value"] for p in past) < cfg["min_daily_turnover"]:
             continue
         if b["high"] / b["low"] - 1 < cfg["impulse_pct"]:
@@ -94,6 +95,8 @@ def main():
         if not frozen_path.exists():
             parser.error("Run train --freeze first; holdout never chooses parameters")
         frozen = json.loads(frozen_path.read_text())
+        if frozen.get("session_policy") != SESSION_POLICY:
+            parser.error("Frozen session policy differs; rerun training in a new output directory")
         if digest(cfg) != frozen["config_sha256"]:
             parser.error("Configuration differs from frozen training configuration")
     iss = ISS(args.cache)
@@ -114,18 +117,33 @@ def main():
             stream.write(json.dumps({"config_sha256": digest(cfg), "start": start, "end": end,
                                      "accessed_at": datetime.now(timezone.utc).isoformat()}) + "\n")
     trades, coverage, errors = [], [], []
+    try:
+        calendar = iss.session_calendar(warmup, end)
+        if not calendar:
+            raise ValueError("SBER hourly session calendar is empty")
+    except (OSError, ValueError, KeyError) as error:
+        calendar = {}
+        errors.append({"scope": "session_calendar", "error": str(error)})
+    disagreements = [
+        {"date": day, "weekday": date.fromisoformat(day).weekday(),
+         "weekday_regular": date.fromisoformat(day).weekday() < 5, "calendar_regular": regular}
+        for day, regular in sorted(calendar.items())
+        if (date.fromisoformat(day).weekday() < 5) != regular]
     scenarios = {"base": [], "double_execution_cost": []}
     # Sensitivity is re-simulated, including entry and stop-distance gates.
     configs = {"base": cfg, "double_execution_cost": {
         **cfg, "spread_bps": cfg["spread_bps"] * 2,
         "slippage_bps_per_side": cfg["slippage_bps_per_side"] * 2}}
-    for number, ticker in enumerate(tickers, 1):
+    for number, ticker in enumerate(tickers if calendar else [], 1):
         print(f"[{number}/{len(tickers)}] {ticker}", flush=True)
         info = {"ticker": ticker, "candidate_days": 0, "empty_minute_days": [],
                 "missing_open_days": [], "first_daily": None, "last_daily": None,
+                "missing_calendar_days": [],
                 "signal_funnel": {name: {} for name in configs}}
         try:
             daily = iss.candles(ticker, warmup, end, 24)
+            info["missing_calendar_days"] = sorted({b["begin"][:10] for b in daily
+                                                    if b["begin"][:10] not in calendar})
             if daily:
                 info.update(first_daily=daily[0]["begin"], last_daily=daily[-1]["begin"])
             days = {}
@@ -138,7 +156,7 @@ def main():
                     elif not any(b["begin"][11:16] == cfg["session_start"] for b in days[day]):
                         info["missing_open_days"].append(day)
                 return days[day]
-            for i, past in candidate_days(daily, cfg, start, end):
+            for i, past in candidate_days(daily, cfg, start, end, calendar):
                 info["candidate_days"] += 1
                 day = daily[i]["begin"][:10]
                 rows = minute_day(day)
@@ -163,16 +181,22 @@ def main():
         coverage.append(info)
         print(f"  candidates={info['candidate_days']} base_signals={len(scenarios['base'])} requests={iss.requests}", flush=True)
     trades = scenarios["base"]
-    incomplete = bool(errors or any(c["empty_minute_days"] for c in coverage)
+    incomplete = bool(errors or any(c["empty_minute_days"] or c["missing_calendar_days"] for c in coverage)
                       or any(t["reason"] == "unresolved" for ts in scenarios.values() for t in ts))
     report = {
         "status": "incomplete" if incomplete else "signal_study_only",
         "phase": args.phase, "start": start, "end": end, "config": cfg,
         "config_sha256": digest(cfg), "tickers": tickers,
         "source": "MOEX ISS, TQBR only, timestamps used as exchange local time",
-        "session_policy": "weekday entries and lookbacks; exits may use weekend candles",
+        "session_policy": SESSION_POLICY,
+        "session_calendar": {"start": warmup, "end": end, "reference": "SBER/TQBR/60",
+                             "regular_days": sum(calendar.values()),
+                             "non_regular_days": len(calendar) - sum(calendar.values()),
+                             "weekday_disagreements": disagreements},
         "cache_sha256": iss.inputs,
         "limitations": [
+            "Session labels use same-day SBER evening trades, unavailable at intraday entry time; retrospective sample selection, not a causal live schedule.",
+            "Missing evening bars or exchange disruptions can misclassify sessions; verify against an announced trading schedule before live use.",
             "Not a capital/lot constrained portfolio; overlapping signals consume independent notional.",
             "Drawdown is CLOSED signal P&L, not portfolio mark-to-market drawdown.",
             "Spread/slippage are assumptions; minute OHLC does not establish executable prices.",
@@ -192,7 +216,8 @@ def main():
             raise SystemExit("Incomplete data/exits: refusing to freeze")
         if frozen_path.exists():
             raise SystemExit("Frozen configuration already exists; use a new output directory for a new experiment")
-        write_json(frozen_path, {"config_sha256": digest(cfg), "config": cfg, "tickers": tickers})
+        write_json(frozen_path, {"config_sha256": digest(cfg), "config": cfg, "tickers": tickers,
+                                 "session_policy": SESSION_POLICY})
     print(json.dumps({"status": report["status"], "base": summarize(trades)}, indent=2))
     if incomplete:
         raise SystemExit(1)
