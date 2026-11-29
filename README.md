@@ -73,6 +73,13 @@ in the monitor's environment or put the binary on the job's `PATH`. Update the s
 The monitor uses curl when no browser path is configured or found. The browser sandbox is enabled by default.
 Run browser-enabled jobs as an unprivileged user. `BROWSER_NO_SANDBOX=1` is available for an already isolated runtime.
 
+### Financial Data probe
+
+Set `FINANCIAL_DATA_API_KEY` in the local `.env` and run `bundle exec ruby bin/financial_data_probe.rb` to check daily commodity closes.
+The client allows up to 300 attempts in a rolling 24-hour window, including failed requests. It saves each slot before connecting and
+blocks requests if the quota state is unavailable. Keep the ignored `.financial_data_quota.json` and `.financial_data_quota.json.lock`
+files across runs. Use a single checkout to make requests with the key so every caller shares that state.
+
 ## Rake tasks:
 ```bash
 # generate both caches (default)
