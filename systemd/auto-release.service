@@ -1,0 +1,10 @@
+[Unit]
+Description=Update Invest Tinkoff Bot after successful GitHub CI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/local/libexec/invest-tinkoff-bot-auto-release /root/apps/invest_tinkoff_bot master /tmp/current_strategy.lock /tmp/daily_trade_report.lock /tmp/invest_tinkoff_bot-market-cache.lock /tmp/invest_tinkoff_bot-cache-health.lock /tmp/invest_tinkoff_bot-strategy-heartbeat.lock

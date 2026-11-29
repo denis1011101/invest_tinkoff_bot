@@ -284,6 +284,28 @@ journalctl -u cache-health.service -u market-cache-refresh.service -u strategy-h
 
 Before enabling `moex-cache-sync.timer` on the local machine, as user `denis` accept the server host key and confirm key-based access (`ssh -i "$MOEX_SYNC_SSH_KEY" -o BatchMode=yes "$MOEX_SYNC_USER@$MOEX_SYNC_HOST" true`), then run one manual `INDEX=IMOEX DRY_RUN=1 bundle exec rake moex_cache:sync` and only after a clean dry-run do one manual real sync. The remote install step executes `<MOEX_SYNC_REMOTE_DIR>/bin/systemd_exec` on the server, so the server checkout must be pulled to a revision that contains this wrapper first.
 
+### Automatic releases
+
+`auto-release.timer` checks `origin/master` every five minutes. It updates a clean deployment checkout only when the exact commit
+has passed the `CI` workflow for a push to `master`, can advance the current revision, and its locked Ruby dependencies are available
+on the machine. The service defers while a job holds one of the locks in `ExecStart`. The update checks out the verified commit in
+detached HEAD mode and protects ignored runtime files. Release output is in `journalctl -u auto-release.service`.
+
+Install the updater outside the deployment checkout so it stays available across releases. Set the checkout, branch, and job locks
+in the service to match the machine. The `--check` flag fetches and validates the candidate without changing the checked-out revision.
+
+```bash
+sudo install -D -m 0755 bin/auto_release /usr/local/libexec/invest-tinkoff-bot-auto-release
+sudo /usr/local/libexec/invest-tinkoff-bot-auto-release --check /root/apps/invest_tinkoff_bot master
+sudo install -m 0644 systemd/auto-release.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now auto-release.timer
+systemctl list-timers auto-release.timer
+```
+
+Before rolling back, disable `auto-release.timer` and wait for any running `auto-release.service` to finish. Keep the timer disabled
+while running the older revision. Re-enable it when the checkout should follow `origin/master` again.
+
 ## Daily trade report
 A once-a-day plain-text Telegram report of **actually executed** trades, independent of the trading strategy. Files: [`bin/daily_trade_report.rb`](bin/daily_trade_report.rb), [`lib/daily_trade_report.rb`](lib/daily_trade_report.rb), [`lib/daily_report_delivery.rb`](lib/daily_report_delivery.rb).
 

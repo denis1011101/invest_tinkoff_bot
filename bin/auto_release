@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() {
+  printf 'auto-release: %s\n' "$*" >&2
+  exit 1
+}
+
+check_only=false
+if [[ ${1:-} == --check ]]; then
+  check_only=true
+  shift
+fi
+[[ $# -ge 2 ]] || fail 'usage: auto_release [--check] CHECKOUT BRANCH [JOB_LOCK ...]'
+
+cd -- "$1"
+branch=$(git check-ref-format --branch "$2")
+shift 2
+export GIT_TERMINAL_PROMPT=0
+
+git_dir=$(git rev-parse --absolute-git-dir)
+exec {release_lock}>>"$git_dir/auto-release.lock"
+flock -n "$release_lock" || exit 0
+
+require_clean_checkout() {
+  local changes
+  changes=$(git status --porcelain)
+  [[ -z "$changes" ]] || fail 'working tree has local changes'
+}
+
+require_clean_checkout
+current=$(git rev-parse HEAD)
+git fetch --no-tags origin "refs/heads/$branch"
+target=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+
+if git merge-base --is-ancestor "$target" "$current"; then
+  printf 'auto-release: %s is already deployed or superseded by the current checkout\n' "${target:0:12}"
+  exit 0
+fi
+git merge-base --is-ancestor "$current" "$target" || fail "cannot fast-forward from $current to $target"
+
+ci_url='https://api.github.com/repos/denis1011101/invest_tinkoff_bot/actions/workflows/ci.yml/runs'
+if ! ci_response=$(curl --disable --silent --show-error --max-time 15 --get "$ci_url" \
+  --header 'Accept: application/vnd.github+json' --write-out '\n%{http_code}' \
+  --data-urlencode "branch=$branch" --data-urlencode "head_sha=$target" \
+  --data-urlencode 'event=push' --data-urlencode 'per_page=1'); then
+  fail 'could not contact GitHub API to check CI'
+fi
+http_status=${ci_response##*$'\n'}
+ci_run=${ci_response%$'\n'*}
+if [[ "$http_status" == 429 || ( "$http_status" == 403 && "${ci_run,,}" == *'rate limit'* ) ]]; then
+  fail "GitHub API rate limit reached (HTTP $http_status) while checking CI"
+fi
+[[ "$http_status" == 200 ]] || fail "GitHub API returned HTTP $http_status while checking CI"
+ci_status=$(python3 -c '
+import json
+import sys
+
+runs = json.load(sys.stdin)["workflow_runs"]
+run = runs[0] if runs else {}
+if (run.get("head_sha"), run.get("head_branch"), run.get("event")) == (*sys.argv[1:], "push"):
+    print(run.get("conclusion") or run["status"])
+else:
+    print("missing")
+' "$target" "$branch" <<<"$ci_run")
+if [[ "$ci_status" != success ]]; then
+  printf 'auto-release: waiting for CI on %s (%s)\n' "${target:0:12}" "$ci_status"
+  exit 0
+fi
+
+staging=$(mktemp -d)
+trap 'rm -rf -- "$staging"' EXIT
+git archive "$target" .ruby-version Gemfile Gemfile.lock bin/systemd_exec | tar -x -C "$staging"
+BUNDLE_FROZEN=true "$staging/bin/systemd_exec" ruby -e 'require "bundler/setup"'
+
+if [[ "$check_only" == true ]]; then
+  printf 'auto-release: %s passed CI and its dependencies are available\n' "${target:0:12}"
+  exit 0
+fi
+
+for lock_path in "$@"; do
+  exec {job_lock}>>"$lock_path"
+  if ! flock -n "$job_lock"; then
+    printf 'auto-release: waiting for %s\n' "$lock_path"
+    exit 0
+  fi
+done
+
+require_clean_checkout
+[[ "$(git rev-parse HEAD)" == "$current" ]] || fail 'working tree changed during preparation'
+git checkout --detach --no-overwrite-ignore "$target"
+printf 'auto-release: deployed %s from %s\n' "${target:0:12}" "$branch"
