@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for an Invest Tinkoff Bot release every five minutes
+
+[Timer]
+OnCalendar=*:02/5
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
