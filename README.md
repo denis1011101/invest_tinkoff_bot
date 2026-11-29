@@ -48,6 +48,38 @@ Exits are intentionally asymmetric by trend. In an **UP** trend the bot holds po
 bundle exec ruby bin/example.rb
 ```
 
+## Price monitor
+
+`bin/price_monitor.rb` maps the standard Investing.com URLs in `tmp/price_monitor.json` to public data sources:
+
+- USD/RUB from [Bank of Russia XML](https://cbr.ru/development/sxml/), with the official rate's effective date.
+- IMOEX2, Brent futures and nickel futures from [MOEX ISS](https://www.moex.com/a2920), with exchange timestamps in Yekaterinburg time.
+  The monitor uses the nearest contract until its final trading date begins in Moscow. It tracks prices per contract.
+  Set `MOEX_CA_BUNDLE` for ISS if needed. The monitor can reuse the bundle created by `scripts/setup_ru_ca.sh` at its default path.
+- Gold, platinum, and palladium spot prices in USD per troy ounce from [Gold API](https://gold-api.com/docs), with the provider's timestamp.
+- S&P 500 and Dow Jones use the latest available daily closes from FRED, dated to the US session, with the change from the prior trading close.
+
+For stock prices, exact TQBR ticker matches can reuse FIGIs from the fresh market instruments cache.
+Uncached tickers still go through broker instrument lookup, and the monitor requests current prices as a batch.
+An unavailable quote keeps its last successful price for the next comparison. Futures retain the contract ID with that price.
+The upper block compares the CBR rate with the rate effective the previous day, and MOEX quotes with their daily
+reference. Spot metals compare with the last successful observation. The first spot observation shows a dash until
+the monitor has a price to compare against.
+
+Other Investing.com URLs in `static_instruments` can use one browser session per run.
+Download [chrome-headless-shell from Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/),
+keep its extracted directory together, and set `BROWSER_PATH=/path/to/chrome-headless-shell`
+in the monitor's environment or put the binary on the job's `PATH`. Update the standalone binary with browser security releases.
+The monitor uses curl when no browser path is configured or found. The browser sandbox is enabled by default.
+Run browser-enabled jobs as an unprivileged user. `BROWSER_NO_SANDBOX=1` is available for an already isolated runtime.
+
+### Financial Data probe
+
+Set `FINANCIAL_DATA_API_KEY` in the local `.env` and run `bundle exec ruby bin/financial_data_probe.rb` to check daily commodity closes.
+The client allows up to 300 attempts in a rolling 24-hour window, including failed requests. It saves each slot before connecting and
+blocks requests if the quota state is unavailable. Keep the ignored `.financial_data_quota.json` and `.financial_data_quota.json.lock`
+files across runs. Use a single checkout to make requests with the key so every caller shares that state.
+
 ## Rake tasks:
 ```bash
 # generate both caches (default)
@@ -251,6 +283,32 @@ journalctl -u cache-health.service -u market-cache-refresh.service -u strategy-h
 ```
 
 Before enabling `moex-cache-sync.timer` on the local machine, as user `denis` accept the server host key and confirm key-based access (`ssh -i "$MOEX_SYNC_SSH_KEY" -o BatchMode=yes "$MOEX_SYNC_USER@$MOEX_SYNC_HOST" true`), then run one manual `INDEX=IMOEX DRY_RUN=1 bundle exec rake moex_cache:sync` and only after a clean dry-run do one manual real sync. The remote install step executes `<MOEX_SYNC_REMOTE_DIR>/bin/systemd_exec` on the server, so the server checkout must be pulled to a revision that contains this wrapper first.
+
+### Automatic releases
+
+`auto-release.timer` checks `origin/master` every five minutes. It updates a clean deployment checkout only when the exact commit
+has passed the `CI` workflow for a push to `master`, can advance the current revision, and its locked Ruby dependencies are available
+on the machine. The service defers while a job holds one of the locks in `ExecStart`. The update checks out the verified commit in
+detached HEAD mode and protects ignored runtime files. Release output is in `journalctl -u auto-release.service`.
+
+After deployment the timer sends Telegram a message with the old and new commits and a link to compare them. It uses
+`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` from `/etc/invest_tinkoff_bot.env`, with optional `RELEASE_TELEGRAM_*` overrides.
+Failed notifications are kept for the next timer run. `--check` leaves the notification queue alone.
+
+Install the updater outside the deployment checkout so it stays available across releases. Set the checkout, branch, and job locks
+in the service to match the machine. The `--check` flag fetches and validates the candidate without changing the checked-out revision.
+
+```bash
+sudo install -D -m 0755 bin/auto_release /usr/local/libexec/invest-tinkoff-bot-auto-release
+sudo /usr/local/libexec/invest-tinkoff-bot-auto-release --check /root/apps/invest_tinkoff_bot master
+sudo install -m 0644 systemd/auto-release.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now auto-release.timer
+systemctl list-timers auto-release.timer
+```
+
+Before rolling back, disable `auto-release.timer` and wait for any running `auto-release.service` to finish. Keep the timer disabled
+while running the older revision. Re-enable it when the checkout should follow `origin/master` again.
 
 ## Daily trade report
 A once-a-day plain-text Telegram report of **actually executed** trades, independent of the trading strategy. Files: [`bin/daily_trade_report.rb`](bin/daily_trade_report.rb), [`lib/daily_trade_report.rb`](lib/daily_trade_report.rb), [`lib/daily_report_delivery.rb`](lib/daily_report_delivery.rb).

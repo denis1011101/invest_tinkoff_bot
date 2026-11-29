@@ -1,5 +1,6 @@
 .env
 .env.bak*
+.financial_data_quota*
 tmp/
 logs/
 .codex

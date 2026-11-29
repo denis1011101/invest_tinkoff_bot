@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() {
+  printf 'auto-release: %s\n' "$*" >&2
+  exit 1
+}
+
+check_only=false
+if [[ ${1:-} == --check ]]; then
+  check_only=true
+  shift
+fi
+[[ $# -ge 2 ]] || fail 'usage: auto_release [--check] CHECKOUT BRANCH [JOB_LOCK ...]'
+
+cd -- "$1"
+branch=$(git check-ref-format --branch "$2")
+shift 2
+export GIT_TERMINAL_PROMPT=0
+
+git_dir=$(git rev-parse --absolute-git-dir)
+exec {release_lock}>>"$git_dir/auto-release.lock"
+flock -n "$release_lock" || exit 0
+
+notice_dir="$git_dir/auto-release-notices"
+telegram_token=${RELEASE_TELEGRAM_BOT_TOKEN:-${TELEGRAM_BOT_TOKEN:-}}
+telegram_chat=${RELEASE_TELEGRAM_CHAT_ID:-${TELEGRAM_CHAT_ID:-}}
+
+require_clean_checkout() {
+  local changes
+  changes=$(git status --porcelain)
+  [[ -z "$changes" ]] || fail 'working tree has local changes'
+}
+
+prepare_release_notice() {
+  local draft subject
+  [[ -n "$telegram_token" && -n "$telegram_chat" ]] || return 0
+
+  subject=$(git show -s --format=%s "$target" |
+    python3 -c 'import sys; print(sys.stdin.buffer.read().decode("utf-8", errors="replace")[:300], end="")')
+  mkdir -p -m 0700 "$notice_dir"
+  draft=$(mktemp "$notice_dir/.draft.XXXXXXXX")
+  printf 'Invest Tinkoff Bot обновлён\n%s · %s → %s\n%s\n\nhttps://github.com/denis1011101/invest_tinkoff_bot/compare/%s...%s\n' \
+    "$branch" "${current:0:8}" "${target:0:8}" "$subject" "$current" "$target" > "$draft"
+  mv -- "$draft" "$notice_dir/pending-$target"
+}
+
+finalize_release_notice() {
+  local deployed="$1" pending
+  for pending in "$notice_dir"/pending-*; do
+    [[ -f "$pending" ]] || continue
+    # Recover an interrupted run only if it actually switched to this commit.
+    if [[ "${pending##*/}" == "pending-$deployed" ]]; then
+      mv -- "$pending" "$notice_dir/ready-$deployed"
+    else
+      rm -- "$pending"
+    fi
+  done
+}
+
+send_release_notices() {
+  local notice response
+  [[ -n "$telegram_token" && -n "$telegram_chat" ]] || return 0
+
+  for notice in "$notice_dir"/ready-*; do
+    [[ -f "$notice" ]] || continue
+    if [[ ! "$telegram_token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
+      printf 'auto-release: invalid Telegram bot token format; notification retained\n' >&2
+      return 1
+    fi
+
+    # Pass the token to curl on stdin rather than in the command line or journal.
+    if ! response=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$telegram_token" |
+      curl --disable --silent --fail --max-time 10 --config - \
+        --data-urlencode "chat_id=$telegram_chat" --data-urlencode "text@$notice" \
+        --data-urlencode 'link_preview_options={"is_disabled":true}') ||
+      ! python3 -c 'import json, sys; sys.exit(json.load(sys.stdin).get("ok") is not True)' <<<"$response" 2>/dev/null; then
+      printf 'auto-release: Telegram notification failed; will retry on the next run\n' >&2
+      return 1
+    fi
+
+    rm -- "$notice" || return 1
+    printf 'auto-release: Telegram notified for %s\n' "${notice##*/ready-}"
+  done
+}
+
+require_clean_checkout
+current=$(git rev-parse HEAD)
+notifications_available=true
+if [[ "$check_only" == false ]]; then
+  finalize_release_notice "$current"
+  send_release_notices || notifications_available=false
+fi
+
+timeout 45 git fetch --no-tags origin "refs/heads/$branch"
+target=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+
+if git merge-base --is-ancestor "$target" "$current"; then
+  printf 'auto-release: %s is already deployed or superseded by the current checkout\n' "${target:0:12}"
+  exit 0
+fi
+git merge-base --is-ancestor "$current" "$target" || fail "cannot fast-forward from $current to $target"
+
+ci_url='https://api.github.com/repos/denis1011101/invest_tinkoff_bot/actions/workflows/ci.yml/runs'
+if ! ci_response=$(curl --disable --silent --show-error --max-time 15 --get "$ci_url" \
+  --header 'Accept: application/vnd.github+json' --write-out '\n%{http_code}' \
+  --data-urlencode "branch=$branch" --data-urlencode "head_sha=$target" \
+  --data-urlencode 'event=push' --data-urlencode 'per_page=1'); then
+  fail 'could not contact GitHub API to check CI'
+fi
+http_status=${ci_response##*$'\n'}
+ci_run=${ci_response%$'\n'*}
+if [[ "$http_status" == 429 || ( "$http_status" == 403 && "${ci_run,,}" == *'rate limit'* ) ]]; then
+  fail "GitHub API rate limit reached (HTTP $http_status) while checking CI"
+fi
+[[ "$http_status" == 200 ]] || fail "GitHub API returned HTTP $http_status while checking CI"
+ci_status=$(python3 -c '
+import json
+import sys
+
+runs = json.load(sys.stdin)["workflow_runs"]
+run = runs[0] if runs else {}
+if (run.get("head_sha"), run.get("head_branch"), run.get("event")) == (*sys.argv[1:], "push"):
+    print(run.get("conclusion") or run["status"])
+else:
+    print("missing")
+' "$target" "$branch" <<<"$ci_run")
+if [[ "$ci_status" != success ]]; then
+  printf 'auto-release: waiting for CI on %s (%s)\n' "${target:0:12}" "$ci_status"
+  exit 0
+fi
+
+staging=$(mktemp -d)
+trap 'rm -rf -- "$staging"' EXIT
+git archive "$target" .ruby-version Gemfile Gemfile.lock bin/systemd_exec | tar -x -C "$staging"
+BUNDLE_FROZEN=true "$staging/bin/systemd_exec" ruby -e 'require "bundler/setup"'
+
+if [[ "$check_only" == true ]]; then
+  printf 'auto-release: %s passed CI and its dependencies are available\n' "${target:0:12}"
+  exit 0
+fi
+
+(
+  for lock_path in "$@"; do
+    exec {job_lock}>>"$lock_path"
+    if ! flock -n "$job_lock"; then
+      printf 'auto-release: waiting for %s\n' "$lock_path"
+      exit 0
+    fi
+  done
+
+  require_clean_checkout
+  [[ "$(git rev-parse HEAD)" == "$current" ]] || fail 'working tree changed during preparation'
+  prepare_release_notice
+  git checkout --detach --no-overwrite-ignore "$target"
+  finalize_release_notice "$target"
+  printf 'auto-release: deployed %s from %s\n' "${target:0:12}" "$branch"
+)
+
+if [[ "$notifications_available" == true ]]; then
+  send_release_notices || true
+fi
