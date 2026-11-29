@@ -30,7 +30,7 @@ require_clean_checkout() {
 
 require_clean_checkout
 current=$(git rev-parse HEAD)
-git fetch --no-tags origin "refs/heads/$branch"
+timeout 45 git fetch --no-tags origin "refs/heads/$branch"
 target=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
 
 if git merge-base --is-ancestor "$target" "$current"; then
