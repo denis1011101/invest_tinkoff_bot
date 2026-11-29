@@ -291,6 +291,10 @@ has passed the `CI` workflow for a push to `master`, can advance the current rev
 on the machine. The service defers while a job holds one of the locks in `ExecStart`. The update checks out the verified commit in
 detached HEAD mode and protects ignored runtime files. Release output is in `journalctl -u auto-release.service`.
 
+After deployment the timer sends Telegram a message with the old and new commits and a link to compare them. It uses
+`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` from `/etc/invest_tinkoff_bot.env`, with optional `RELEASE_TELEGRAM_*` overrides.
+Failed notifications are kept for the next timer run. `--check` leaves the notification queue alone.
+
 Install the updater outside the deployment checkout so it stays available across releases. Set the checkout, branch, and job locks
 in the service to match the machine. The `--check` flag fetches and validates the candidate without changing the checked-out revision.
 

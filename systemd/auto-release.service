@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=oneshot
 User=root
 UMask=0077
+EnvironmentFile=-/etc/invest_tinkoff_bot.env
 ExecStart=/usr/local/libexec/invest-tinkoff-bot-auto-release /root/apps/invest_tinkoff_bot master \
   /tmp/current_strategy.lock /tmp/wishlist_scan.lock /tmp/price_monitor.lock /tmp/moex_refresh.lock /tmp/daily_trade_report.lock \
   /tmp/invest_tinkoff_bot-market-cache.lock /tmp/invest_tinkoff_bot-cache-health.lock /tmp/invest_tinkoff_bot-strategy-heartbeat.lock
