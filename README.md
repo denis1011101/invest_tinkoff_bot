@@ -136,6 +136,8 @@ ORDER_ID=<broker order id> APPLY=1 bundle exec rake state:resolve_sell
 - `lib/telegram_confirm.rb` — Telegram confirm/send helpers
 - `lib/broker_tls.rb` — attaches the extra broker CA bundle to the T-Invest REST client alone (see Broker TLS below)
 - `bin/current_strategy.rb` — main strategy runner
+- `bin/rocket_strategy.rb` — one-shot virtual-only «Ракета» simulation runner (cron every minute; never sends broker orders)
+- `lib/rocket/` — isolated modules for «Ракета» virtual simulation (money math, clock, config, atomic state store, universe, read-only market data, signal/execution model, ledger, report, optional notifier)
 - `bin/example.rb` — basic gRPC examples and helpers
 - `bin/sync_moex_cache` — command-line wrapper around the MOEX push sync flow
 - `tools/backtest/` — Python portfolio backtest of the strategy on a fixed MOEX ISS snapshot (see its README for the model and its limits)
@@ -349,3 +351,80 @@ REPORT_DAY=2026-07-23 FORCE_SEND=1 bundle exec ruby bin/daily_trade_report.rb
 - `DAILY_REPORT_INDEX` — index ticker for the snapshot (default `IMOEX`).
 - `DAILY_REPORT_OPERATION_LOOKBACK_DAYS` — overlap used to find orders submitted before their fills (default `7`).
 - Telegram uses `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`, overridable via `DAILY_REPORT_TELEGRAM_BOT_TOKEN`/`DAILY_REPORT_TELEGRAM_CHAT_ID`.
+
+## «Ракета» (виртуальная симуляция)
+
+Полностью изолированный от боевого бота эксперимент на реальных рыночных данных. **Никогда не отправляет реальные поручения брокеру** (независимо от `AUTO_CONFIRM` и других настроек `bin/current_strategy.rb`), не обращается к `grpc_orders`/`grpc_users`/`grpc_operations` и не изменяет `tmp/strategy_state.json`.
+
+Точка входа: [`bin/rocket_strategy.rb`](bin/rocket_strategy.rb) (одноразовый запуск без демона), модули в [`lib/rocket/`](lib/rocket/).
+
+### Три независимых виртуальных варианта
+
+Варианты представляют собой альтернативные симуляции и **не складываются**. У каждого свой недельный лимит, свой потолок себестоимости, свои открытые/закрытые позиции и своя статистика:
+
+| Вариант | Рост за 3 мин | Объём к обычному | Цель лимитной продажи (до комиссий) |
+| --- | --- | --- | --- |
+| `main` (основной) | `>= 1%` | `>= ×4` | `+1%` |
+| `sensitive` (чувствительный) | `>= 0.75%` | `>= ×3` | `+0.8%` |
+| `strict` (строгий) | `>= 1.5%` | `>= ×5` | `+1.5%` |
+
+### Правила, лимиты и изоляция
+
+- **Универсум** — только рублёвые акции `TQBR` из актуального состава `IMOEX` по пересечению существующих кэшей `tmp/market_instruments_cache.json` и `tmp/moex_index_cache.json`. Жёстко заданных списков нет. Перед сканированием входов проверяется внутренняя свежесть обоих кэшей (`updated_at <= ROCKET_CACHE_MAX_AGE_HOURS`, по умолчанию 72 ч), индекс `IMOEX`, положительные цена и лот, флаги `api_trade_available_flag`/`buy_available_flag`/`sell_available_flag`, а для кандидатов — живой `share_by_ticker` (`NORMAL_TRADING`, `min_price_increment`) и открытая сессия (`TradingSchedules`).
+- **Экономия запросов** — сначала пакетный `last_prices` по всему пересечению и открытым позициям, затем отсев бумаг, у которых 1 лот с комиссией не влезает в `ROCKET_ATTEMPT_BUDGET_RUB`, и предотбор по изменению цены к сохранённому снимку (`ROCKET_PREFILTER_FACTOR=0.5`, не более `ROCKET_MAX_CANDLE_CALLS=15` запросов свечей за запуск). Подробные проверки (`candles`, `order_book`, `share_by_ticker`) делаются только для кандидатов и позиций в сопровождении.
+- **Недельный лимит** — максимум **1 виртуальная попытка покупки за календарную неделю** (с понедельника `00:00 +03:00` по Москве). Попытка расходуется и сохраняется на диск **в момент отправки виртуальной заявки**, даже если при проверке исполнения она не исполнится или процесс оборвётся. Наблюдение и отклонения до отправки (широкий спред, неполные данные, не влезает в бюджет/потолок) попытку не расходуют. После продажи в ту же неделю новых попыток нет; при отсутствии сигнала неделя просто пропускается.
+- **Бюджет и потолок** — до `500 ₽` за попытку **включая комиссию покупки**, только целые лоты (`>= 1`). Общий потолок себестоимости открытых позиций с учётом активных резервов — `2 000 ₽` на вариант. Усреднение по уже открытому/зарезервированному инструменту и плечо запрещены. На следующей неделе можно открыть новую позицию по другому тикеру даже при наличии зависших.
+- **Лимитная продажа и комиссии** — сразу после виртуального исполнения покупки выставляется виртуальная лимитная продажа от цены исполнения (`fill_price * (1 + target)` с округлением вверх до шага цены `min_price_increment`). Вся денежная арифметика выполняется на `Rational`, комиссия (`ROCKET_FEE_RATE`, по умолчанию `0.003` = 0,3% за сторону) округляется вверх до копеек. До отправки покупки проверяется строго положительный чистый результат после обеих комиссий (`> 0`), иначе вход отклоняется без расхода попытки; после исполнения при пограничном округлении цена продажи поднимается по шагу цены до строго положительного итога. В минус не продаёт; старые позиции продолжают сопровождаться в следующих сессиях, после расходования попытки, смены недели и даже при устаревших кэшах универсума.
+
+### Методика расчёта сигнала, стакана и допущения модели
+
+1. **Обычный объём и рост (без взгляда в будущее)**:
+   - Используются **только завершённые** (`is_complete == true` и `time + 60s <= now`) 1-минутные свечи строго до момента запуска; формирующаяся текущая свеча и будущие свечи игнорируются.
+   - Последняя завершённая свеча должна быть свежей (`age <= ROCKET_MAX_CANDLE_AGE_SEC`, по умолчанию 150 с), а всё сигнальное окно (`W = 3` мин) должно целиком лежать внутри одной торговой сессии MOEX.
+   - Опорная цена `ref_close` — закрытие последней завершённой свечи строго до начала окна, в той же сессии и не старше `ROCKET_MAX_REF_GAP_MIN` (10 мин). Рост: `(signal_close - ref_close) / ref_close`.
+   - База обычного объёма — до `ROCKET_BASELINE_MINUTES` (60) минутных слотов строго перед окном в той же сессии. Требуется минимум `ROCKET_BASELINE_MIN_SLOTS` (20) слотов и минимум `ROCKET_BASELINE_MIN_ACTIVE` (5) минут с ненулевым объёмом. Пустые минуты считаются с объёмом 0: `expected_window_volume = baseline_volume * W / baseline_slots`, кратность = `window_volume / expected_window_volume`.
+2. **Проверка спреда, стакана и исполнимости входа**:
+   - На первом снимке стакана (`depth=ROCKET_BOOK_DEPTH`, 10) обязательна метка времени `orderbook_ts` (при отсутствии — fail-closed пропуск), проверяются свежесть (`<= ROCKET_BOOK_MAX_AGE_SEC`, 30 с), непустые bid/ask, отсутствие планки (`best_ask < limit_up`), спред `(ask - bid) / mid <= ROCKET_MAX_SPREAD_PCT` (0,2%), уход вверх `(best_ask - signal_close) / signal_close <= ROCKET_MAX_CHASE_PCT` (0,5%), откат вниз `(signal_close - best_ask) / signal_close <= ROCKET_MAX_PULLBACK_PCT` (0,5%, защита от входа в «падающую ракету») и наличие ликвидности на ask по цене лимита.
+   - После фиксации попытки и резерва на диске выдерживается пауза `ROCKET_FILL_DELAY_SEC` (2 с) и запрашивается **повторный** снимок стакана. Повторный стакан обязан иметь `orderbook_ts >= submitted_at` (не старше момента отправки виртуальной заявки) и быть свежим. Заявка исполняется по уровням ask `<= limit_buy_price` (VWAP, возможно частичное исполнение или полное неисполнение при уходе цены / устаревшем или недоступном стакане — в этом случае резерв освобождается, а недельная попытка остаётся израсходованной).
+3. **Исполнение выхода между запусками (допущения помечаются в сделке)**:
+   - Проверяются только завершённые 1-м свечи строго **после** минуты входа (`candle.time >= floor_minute(opened_at) + 60s`), чтобы максимумы до входа и сама сигнальная минута никогда не засчитывались как выход. Длинные интервалы разбиваются на чанки `<= 23 ч`. Метка `last_exit_checked_at` продвигается **только** до границы последнего успешно прочитанного интервала (при временном сбое API интервал остаётся непроверенным и будет перепроверен после восстановления связи).
+   - По умолчанию действует консервативный режим `ROCKET_EXIT_FILL_MODE=through` (требуется пробой `high > sell_limit_price`; в режиме `touch` достаточно `high >= sell_limit_price`). Дополнительно при близости текущей цены проверяется живой свежий стакан (`orderbook_ts > opened_at`, сумма bid по цене `>= sell_limit_price` покрывает объём позиции).
+   - Допущения (`limit_fill_at_order_price`, `between_runs_1m_high_through` / `between_runs_1m_high_touch` / `live_bid_liquidity_checked`) сохраняются в каждой закрытой сделке и выводятся в отчёте.
+
+### Состояние, журнал сигналов, защита и отчёты
+
+- `tmp/rocket_state.json` — постоянное состояние симуляции, записывается атомарно (временный файл + `fsync` + `rename`). При повреждении JSON или нарушении схемы скрипт завершается с кодом `2` (`CorruptedStateError`) и **не обнуляет ограничения**.
+- `tmp/rocket_strategy.lock` — неблокирующая блокировка `flock` от параллельных запусков; дополнительно повторный запуск в ту же минуту (МСК) пропускается идемпотентно.
+- `logs/rocket_signals.jsonl` — отдельный журнал всех подходящих сигналов для анализа (с полями `eligible_for_attempt` и `skip_reason`), независимый от счётчика виртуальных попыток.
+- Все отчёты и опциональные сообщения Telegram помечены заголовком `[ВИРТУАЛЬНО / СИМУЛЯЦИЯ «РАКЕТА» — РЕАЛЬНЫЕ ЗАЯВКИ НЕ ОТПРАВЛЯЮТСЯ]` и показывают зависшую сумму, текущий нереализованный результат (после комиссий) и реализованный результат по каждому варианту отдельно.
+
+### Ручной просмотр состояния и пример cron (раз в минуту)
+
+В тихие минуты (без сигналов и виртуальных событий) `bin/rocket_strategy.rb` пишет одну компактную строку состояния в лог. Полный многострочный отчёт выводится при наличии событий, при флаге `--verbose` (`ROCKET_VERBOSE_REPORT=1`) или при ручном просмотре `--report-only`:
+
+```bash
+# Печать полного отчёта виртуальной симуляции без запросов к брокеру
+bundle exec ruby bin/rocket_strategy.rb --report-only
+
+# Один прогон симуляции (с подробным отчётом даже без событий — добавьте --verbose)
+bundle exec ruby bin/rocket_strategy.rb --verbose
+```
+
+Пример расписания cron (на сервере в UTC, с серверным CA-бандлом для gRPC/REST брокера; не включает реальную торговлю):
+
+```cron
+* * * * * /usr/bin/flock -n /tmp/rocket_strategy_cron.lock /bin/bash -lc 'cd /root/apps/invest_tinkoff_bot && GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/ssl/invest_bot/roots_with_ru.pem bundle exec ruby bin/rocket_strategy.rb >> /root/apps/invest_tinkoff_bot/logs/rocket_strategy.log 2>&1'
+```
+
+### Настройки (`ROCKET_*`)
+
+- `ROCKET_FEE_RATE` — комиссия за сторону в долях (по умолчанию `0.003` = 0,3%).
+- `ROCKET_ATTEMPT_BUDGET_RUB` — бюджет одной попытки с комиссией покупки (по умолчанию `500`).
+- `ROCKET_COST_CEILING_RUB` — потолок себестоимости открытых позиций + резервов на вариант (по умолчанию `2000`).
+- `ROCKET_CACHE_MAX_AGE_HOURS` — максимальный возраст кэшей `market_instruments_cache.json` и `moex_index_cache.json` (по умолчанию `72`).
+- `ROCKET_WINDOW_MINUTES` / `ROCKET_BASELINE_MINUTES` / `ROCKET_BASELINE_MIN_SLOTS` / `ROCKET_BASELINE_MIN_ACTIVE` — параметры окна роста и базы обычного объёма (`3` / `60` / `20` / `5`).
+- `ROCKET_MAX_SPREAD_PCT` / `ROCKET_MAX_CHASE_PCT` / `ROCKET_MAX_PULLBACK_PCT` / `ROCKET_BOOK_DEPTH` / `ROCKET_BOOK_MAX_AGE_SEC` / `ROCKET_FILL_DELAY_SEC` — параметры проверки стакана, отката и задержки исполнения (`0.2` / `0.5` / `0.5` / `10` / `30` / `2`).
+- `ROCKET_EXIT_FILL_MODE` — правило исполнения лимитной продажи по 1-м свечам между запусками: `through` (по умолчанию, пробой `high > limit`) или `touch` (`high >= limit`).
+- `ROCKET_VERBOSE_REPORT` — `1` включает печать полного многострочного отчёта даже в тихие минуты (по умолчанию `0` — одна компактная строка).
+- `ROCKET_TELEGRAM` — по умолчанию выключено (`0`); явное `1` включает отправку виртуальных событий в Telegram (`ROCKET_TELEGRAM_BOT_TOKEN`/`ROCKET_TELEGRAM_CHAT_ID` с fallback на `TELEGRAM_*`).
+- `ROCKET_STATE_PATH` / `ROCKET_LOCK_PATH` / `ROCKET_SIGNAL_LOG_PATH` — пути к файлам состояния, блокировки и журнала сигналов.
