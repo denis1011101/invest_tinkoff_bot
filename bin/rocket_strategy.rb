@@ -47,6 +47,9 @@ end
 require 'invest_tinkoff'
 require_relative '../lib/broker_tls'
 
+# MoexISS загружает broker_tls до появления класса клиента, поэтому повторяем настройку здесь.
+TradingLogic::BrokerTls.apply!
+
 token = ENV.fetch('TINKOFF_TOKEN', nil)
 abort('Set TINKOFF_TOKEN for read-only market data access') if token.to_s.strip.empty?
 
