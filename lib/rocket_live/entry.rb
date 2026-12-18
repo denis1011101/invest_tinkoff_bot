@@ -13,8 +13,8 @@ module TradingLogic
       Money = Rocket::Money
 
       def self.fresh?(row, trade, now)
-        return false unless row['mode'] == 'virtual_simulation' && row['variant'] == 'sensitive'
-        return false unless row['eligible_for_attempt'] == true || %w[weekly_attempt_used already_open_instrument].include?(row['skip_reason'])
+        return false unless row['mode'] == 'market_signal' && row['variant'] == 'sensitive'
+        return false unless row['eligible_for_attempt'] == true && row['skip_reason'].nil?
 
         at = Time.iso8601(row.fetch('recorded_at'))
         armed = Time.iso8601(trade.fetch('armed_at'))

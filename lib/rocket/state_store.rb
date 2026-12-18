@@ -14,6 +14,7 @@ module TradingLogic
     class StateStore
       SCHEMA_VERSION = 1
       DEFAULT_STATE_PATH = File.expand_path('../../tmp/rocket_state.json', __dir__)
+      SCANNER_PATH = File.expand_path('../../tmp/rocket_scanner.json', __dir__)
       DEFAULT_LOCK_PATH = File.expand_path('../../tmp/rocket_strategy.lock', __dir__)
 
       class Error < StandardError; end

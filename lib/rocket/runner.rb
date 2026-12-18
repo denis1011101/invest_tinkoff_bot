@@ -25,8 +25,8 @@ module TradingLogic
       DEFAULT_SCHEDULE_CACHE = File.expand_path('../../tmp/trading_schedules_cache.json', __dir__)
       LIVE_BOOK_EXIT_PROXIMITY = Rational(998, 1000)
 
-      def initialize(market_data:, state_store: StateStore.new, signal_log: SignalLog.new,
-                     config: Config.from_env, notifier: nil,
+      def initialize(market_data:, state_store: nil, signal_log: nil,
+                     config: Config.from_env, notifier: nil, signals_only: false,
                      market_cache_path: MarketCache::CACHE_PATH,
                      moex_index_cache_path: MoexISS::CACHE_PATH,
                      trading_schedule_cache_path: DEFAULT_SCHEDULE_CACHE,
@@ -34,9 +34,10 @@ module TradingLogic
                      sleeper: Kernel.method(:sleep),
                      logger: nil)
         @market_data = market_data
-        @state_store = state_store
-        @signal_log = signal_log
+        @state_store = state_store || StateStore.new(state_path: signals_only ? StateStore::SCANNER_PATH : StateStore::DEFAULT_STATE_PATH)
+        @signal_log = signal_log || SignalLog.new(path: signals_only ? SignalLog::LIVE_PATH : SignalLog::DEFAULT_PATH)
         @config = config
+        @signals_only = signals_only
         @notifier = notifier
         @market_cache_path = market_cache_path
         @moex_index_cache_path = moex_index_cache_path
@@ -66,20 +67,21 @@ module TradingLogic
           return { status: :duplicate_minute, minute: minute_key, skipped: true, events: [], state: state, quotes: {} }
         end
 
-        events = recover_reservations!(state, now: now)
+        events = @signals_only ? [] : recover_reservations!(state, now: now)
         universe = load_universe(now)
         quotes = fetch_batch_quotes(state, universe)
 
-        # Сопровождение открытых позиций идёт всегда — даже при исчерпанной попытке,
+        # В симуляции сопровождение открытых позиций идёт даже при исчерпанной попытке,
         # после смены недели или при устаревшем кэше универсума.
-        events.concat(accompany_open_positions!(state, quotes: quotes, now: now))
+        events.concat(accompany_open_positions!(state, quotes: quotes, now: now)) unless @signals_only
 
         if universe[:ok]
-          scan_and_simulate!(state, universe: universe[:instruments], quotes: quotes, now: now, week_key: week_key, events: events)
+          scan_candidates!(state, universe: universe[:instruments], quotes: quotes, now: now, week_key: week_key, events: events)
         else
           @logger&.warn("Rocket: entry scan skipped — universe unavailable (#{universe[:reason]})")
         end
 
+        state['mode'] = 'signals_only' if @signals_only
         state['last_run_minute'] = minute_key
         state['last_run_at'] = now.utc.iso8601
         @state_store.save(state)
@@ -88,7 +90,7 @@ module TradingLogic
           status: :ok, skipped: false, now: now, week_key: week_key,
           universe: universe, quotes: quotes, events: events, state: state
         }
-        notify_if_needed(result)
+        notify_if_needed(result) unless @signals_only
         result
       end
 
@@ -191,7 +193,7 @@ module TradingLogic
         pos['last_exit_checked_at'] = checked_until.utc.iso8601
       end
 
-      def scan_and_simulate!(state, universe:, quotes:, now:, week_key:, events:)
+      def scan_candidates!(state, universe:, quotes:, now:, week_key:, events:)
         candidates = select_prefilter_candidates(state, universe: universe, quotes: quotes, now: now)
         record_price_snapshot!(state, quotes: quotes, now: now)
         return unless Clock.in_session?(now)
@@ -260,11 +262,19 @@ module TradingLogic
         return unless metrics[:ok]
 
         matching = @config.variants.select { |v| metrics[:growth] >= v.growth && metrics[:volume_multiple] >= v.volume }
+        matching.select! { |v| v.key == 'sensitive' } if @signals_only
         return if matching.empty?
 
         info = @market_data.instrument_info(ticker: item[:ticker])
         book = @market_data.order_book(figi: item[:figi], depth: @config.book_depth)
         market_gate = evaluate_candidate_market_gate(info: info, book: book, metrics: metrics, now: now)
+
+        if @signals_only
+          variant = matching.first
+          decision = { eligible: market_gate[:ok], skip_reason: market_gate[:reason] }
+          return log_signal_if_due!(state['variants'].fetch(variant.key), variant: variant, item: item, metrics: metrics,
+                                                                          market_gate: market_gate, decision: decision, now: now, events: events)
+        end
 
         submissions = evaluate_matching_variants(
           state, matching: matching, item: item, info: info, book: book,
@@ -323,7 +333,7 @@ module TradingLogic
 
         Ledger.record_signal!(v_state, figi: item[:figi], now: now)
         record = {
-          mode: 'virtual_simulation',
+          mode: @signals_only ? 'market_signal' : 'virtual_simulation',
           recorded_at: now.utc.iso8601,
           variant: variant.key,
           ticker: item[:ticker],

@@ -65,7 +65,7 @@ RSpec.describe TradingLogic::Rocket::Runner do
     [market_path, moex_path]
   end
 
-  def build_env(dir, now:, market_data:, config: nil, notifier: nil, tickers: ['AAA'], prices: {}, lots: {})
+  def build_env(dir, now:, market_data:, config: nil, notifier: nil, tickers: ['AAA'], prices: {}, lots: {}, signals_only: false)
     market_path, moex_path = write_fresh_caches(dir, now: now, tickers: tickers, prices: prices, lots: lots)
     cfg = config || TradingLogic::Rocket::Config.new('ROCKET_FILL_DELAY_SEC' => '0')
     store = TradingLogic::Rocket::StateStore.new(
@@ -81,12 +81,36 @@ RSpec.describe TradingLogic::Rocket::Runner do
       signal_log: signal_log,
       config: cfg,
       notifier: notifier,
+      signals_only: signals_only,
       market_cache_path: market_path,
       moex_index_cache_path: moex_path,
       clock: -> { clock_time },
       sleeper: ->(_) {}
     )
     [runner, store, signal_log, cfg, ->(t) { clock_time = t }, market_path, moex_path]
+  end
+
+  it 'scans only sensitive without sending messages, opening positions or managing virtual trades' do
+    Dir.mktmpdir do |dir|
+      now = Time.utc(2026, 8, 17, 9, 0, 10)
+      md = double('market_data')
+      allow(md).to receive(:last_prices).and_return('FIGI_AAA' => { price: 102r, time: now })
+      allow(md).to receive(:candles_1m).and_return(spike_candles(now: now, spike_close: 102, spike_vol: 80))
+      allow(md).to receive(:instrument_info).and_return(make_info(ticker: 'AAA', figi: 'FIGI_AAA'))
+      allow(md).to receive(:tradable_instrument?).and_return(true)
+      allow(md).to receive(:session_open?).and_return({ open: true })
+      expect(md).to receive(:order_book).once.and_return(make_book(figi: 'FIGI_AAA', bid: 101.95, ask: 102, ts: now))
+      cfg = TradingLogic::Rocket::Config.new('ROCKET_TELEGRAM' => '1', 'TELEGRAM_BOT_TOKEN' => 'test', 'TELEGRAM_CHAT_ID' => '1')
+      runner, store, log = build_env(dir, now: now, market_data: md, config: cfg, notifier: double('notifier'), signals_only: true)
+      expect(runner).not_to receive(:accompany_open_positions!)
+      expect(runner).not_to receive(:execute_submissions!)
+      expect(runner.run[:events].map { |e| e[:type] }).to eq([:signal_recorded])
+      expect(runner.run[:status]).to eq(:duplicate_minute)
+      expect(File.readlines(log.path).map { |row| JSON.parse(row) }).to contain_exactly(
+        include('mode' => 'market_signal', 'variant' => 'sensitive', 'eligible_for_attempt' => true, 'skip_reason' => nil)
+      )
+      expect(store.load['variants'].values).to all(include('open_positions' => [], 'attempts' => [], 'reserved_orders' => []))
+    end
   end
 
   it 'executes isolated virtual trades across variants, logs signals separately, and never sends real orders' do

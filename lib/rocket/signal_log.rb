@@ -8,6 +8,7 @@ module TradingLogic
     # Журнал всех подходящих сигналов (JSONL), ведётся отдельно от виртуальных попыток покупки.
     class SignalLog
       DEFAULT_PATH = File.expand_path('../../logs/rocket_signals.jsonl', __dir__)
+      LIVE_PATH = File.expand_path('../../logs/rocket_live_signals.jsonl', __dir__)
 
       attr_reader :path
 

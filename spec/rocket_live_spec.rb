@@ -15,8 +15,8 @@ RSpec.describe TradingLogic::RocketLive do
   let(:market) { rocket::MarketData.new(client) }
   let(:worker) { live::Worker.new(store: store, broker: client, market: market, clock: -> { @time }) }
   let(:signal) do
-    { 'recorded_at' => (now - 12).iso8601, 'candle_time' => (now - 75).iso8601, 'mode' => 'virtual_simulation',
-      'ticker' => 'TEST', 'figi' => 'F', 'variant' => 'sensitive', 'skip_reason' => 'weekly_attempt_used' }
+    { 'recorded_at' => (now - 12).iso8601, 'candle_time' => (now - 75).iso8601, 'mode' => 'market_signal',
+      'ticker' => 'TEST', 'figi' => 'F', 'variant' => 'sensitive', 'eligible_for_attempt' => true }
   end
   let(:info) do
     rocket::InstrumentInfo.new(ticker: 'TEST', figi: 'F', lot: 1, currency: 'rub', class_code: 'TQBR', exchange: 'MOEX',
@@ -149,7 +149,8 @@ RSpec.describe TradingLogic::RocketLive do
 
   it 'blocks stale, pre-activation and other variant signals' do
     expect(client).not_to receive(:account)
-    worker.run([signal.merge('variant' => 'main'), signal.merge('recorded_at' => (now - 70).iso8601),
+    worker.run([signal.merge('mode' => 'virtual_simulation'), signal.merge('eligible_for_attempt' => false),
+                signal.merge('variant' => 'main'), signal.merge('recorded_at' => (now - 70).iso8601),
                 signal.merge('candle_time' => (now - 120).iso8601), signal.merge('skip_reason' => 'order_book_unavailable')])
   end
 

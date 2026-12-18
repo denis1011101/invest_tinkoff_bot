@@ -45,7 +45,7 @@ File.open('/tmp/current_strategy.lock', File::RDWR | File::CREAT, 0o600) do |loc
     data = store.read
     exit if live::Worker::TERMINAL.include?(data['phase'])
     if data['phase'] == 'armed'
-      path = TradingLogic::Rocket::SignalLog::DEFAULT_PATH
+      path = TradingLogic::Rocket::SignalLog::LIVE_PATH
       rows = File.readlines(path).last(44).map { |line| JSON.parse(line) } if File.file?(path)
       unless rows.any? { |r| live::Entry.fresh?(r, data, Time.now.utc) }
         puts 'Rocket live armed, waiting for a new sensitive signal'
