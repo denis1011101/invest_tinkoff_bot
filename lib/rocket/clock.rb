@@ -17,7 +17,17 @@ module TradingLogic
         time.getlocal(MSK)
       end
 
-      # Понедельник календарной недели по Москве (ключ недельной попытки).
+      # Календарный день по Москве (ключ дневной попытки).
+      def day_key(time)
+        msk(time).to_date.iso8601
+      end
+
+      # Суббота и воскресенье по Москве: «Ракета» не работает в выходные.
+      def weekend?(time)
+        msk(time).to_date.cwday >= 6
+      end
+
+      # Понедельник календарной недели по Москве.
       def week_key(time)
         date = msk(time).to_date
         (date - (date.cwday - 1)).iso8601
@@ -52,13 +62,16 @@ module TradingLogic
       end
 
       def in_session?(time)
+        return false if weekend?(time)
+
         minutes = minutes_of_day(time)
         segments.any? { |seg| minutes >= seg[:from] && minutes < seg[:to] }
       end
 
       # Начало сессии (Time, UTC), внутри которой целиком лежит окно [from, to]; nil, если окно
-      # пересекает паузу между сессиями или выходит за их границы.
+      # попадает на выходной по Москве, пересекает паузу между сессиями или выходит за их границы.
       def session_start_for_window(from, to)
+        return nil if weekend?(from) || weekend?(to)
         return nil unless from.utc.to_date == to.utc.to_date
 
         low = minutes_of_day(from)
@@ -70,8 +83,8 @@ module TradingLogic
         day_start + (seg[:from] * MINUTE)
       end
 
-      # Могли ли в интервале (from, to] идти торги — грубая проверка по часам, чтобы не ходить
-      # за свечами ночью. Выходные не исключаем: часы выходных сессий не моделируются.
+      # Могли ли в интервале (from, to] идти торги (пн–пт по Москве) — чтобы не ходить за свечами
+      # ночью и в выходные.
       def session_possible?(from, to)
         return false if to <= from
 
@@ -84,7 +97,7 @@ module TradingLogic
           segments.any? do |seg|
             seg_from = day_start + (seg[:from] * MINUTE)
             seg_to = day_start + (seg[:to] * MINUTE)
-            seg_from < to && seg_to > from
+            !weekend?(seg_from) && seg_from < to && seg_to > from
           end
         end
       end

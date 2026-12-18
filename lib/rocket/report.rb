@@ -14,17 +14,18 @@ module TradingLogic
       module_function
 
       def build(state:, config:, now:, quotes: {}, events: [])
-        week_key = Clock.week_key(now)
+        day_key = Clock.day_key(now)
+        effective_quotes = quotes.empty? ? Ledger.latest_quotes_from_history(state) : quotes
         variants = config.variants.map do |variant|
           v_state = state['variants'][variant.key]
-          summary = Ledger.unrealized_summary(v_state, quotes_by_figi: quotes, fee_rate: config.fee_rate)
+          summary = Ledger.unrealized_summary(v_state, quotes_by_figi: effective_quotes, fee_rate: config.fee_rate)
           {
             key: variant.key,
             label: variant.label,
             growth_pct: variant.growth_pct,
             volume_multiple: variant.volume_multiple,
             target_pct: variant.target_pct,
-            week_attempt: v_state['attempts_by_week'][week_key],
+            day_attempt: v_state['attempts_by_day'][day_key],
             stats: v_state['stats'],
             summary: summary
           }
@@ -32,7 +33,7 @@ module TradingLogic
         {
           mode: 'virtual_simulation',
           now: now.utc,
-          week_key: week_key,
+          day_key: day_key,
           fee_rate_pct: (config.fee_rate * 100).round(3).to_f,
           variants: variants,
           events: Array(events)
@@ -44,14 +45,14 @@ module TradingLogic
         uni = result[:universe]
         uni_str = uni&.fetch(:ok, false) ? "ok(#{uni[:instruments].size})" : "skip(#{uni&.fetch(:reason, 'n/a')})"
         open_counts = config.variants.map { |v| "#{v.key}:#{result[:state]['variants'][v.key]['open_positions'].size}" }.join('/')
-        "[ВИРТУАЛЬНО] Ракета: #{ts} | неделя=#{result[:week_key]} | универсум=#{uni_str} | " \
+        "[ВИРТУАЛЬНО] Ракета: #{ts} | день=#{result[:day_key]} | универсум=#{uni_str} | " \
           "открыто=#{open_counts} | события=#{Array(result[:events]).size}"
       end
 
       def format(report)
         lines = [
           HEADER,
-          "Время (МСК): #{Clock.msk(report[:now]).strftime('%Y-%m-%d %H:%M:%S %:z')} | Неделя с #{report[:week_key]} | " \
+          "Время (МСК): #{Clock.msk(report[:now]).strftime('%Y-%m-%d %H:%M:%S %:z')} | День: #{report[:day_key]} | " \
           "Комиссия: #{report[:fee_rate_pct]}%/стор.",
           'Варианты независимы (альтернативные симуляции, итоги не складываются):'
         ]
@@ -69,14 +70,14 @@ module TradingLogic
       def format_variant(v)
         s = v[:summary]
         stats = v[:stats]
-        attempt = v[:week_attempt]
+        attempt = v[:day_attempt]
         attempt_str = attempt ? "использована (#{attempt['ticker']} #{attempt['status']})" : 'доступна'
         unrealized_str = Money.rub(s[:unrealized_net_pnl], signed: true)
         unrealized_str = "#{unrealized_str} (неполные котировки)" if s[:incomplete_quotes] && s[:unrealized_net_pnl]
 
         lines = [
           "- [#{v[:key]}] #{v[:label]} (рост>=#{v[:growth_pct]}%, объём>=x#{v[:volume_multiple]}, цель=+#{v[:target_pct]}%): " \
-          "попытка недели=#{attempt_str} | сигналы=#{stats['signals_count']} | попытки=#{stats['attempts_count']} " \
+          "попытка дня=#{attempt_str} | сигналы=#{stats['signals_count']} | попытки=#{stats['attempts_count']} " \
           "(исполн.=#{stats['filled_count']}, неисполн.=#{stats['unfilled_count']}, закрыто=#{stats['closed_count']})",
           "  Зависшая сумма: #{Money.rub(s[:stuck_cost])} ₽ (резерв: #{Money.rub(s[:reserved_cost])} ₽) | " \
           "Нереализованный результат (после комиссий): #{unrealized_str} ₽ | " \
@@ -105,13 +106,13 @@ module TradingLogic
           "(ожид. чисто #{Money.rub(ev[:expected_net_pnl], signed: true)} ₽)"
         when :buy_unfilled
           "[#{ev[:variant]}] ВИРТУАЛЬНАЯ ПОКУПКА НЕ ИСПОЛНЕНА #{ev[:ticker]} @#{Money.dump(ev[:limit_buy_price])} " \
-          "(причина=#{ev[:reason]}, недельная попытка израсходована)"
+          "(причина=#{ev[:reason]}, дневная попытка израсходована)"
         when :exit_filled
           assumptions = Array(ev[:assumptions]).join(', ')
           "[#{ev[:variant]}] ВИРТУАЛЬНАЯ ПРОДАЖА #{ev[:ticker]} #{ev[:lots]}л @#{Money.dump(ev[:exit_price])} " \
             "чисто #{Money.rub(ev[:realized_net_pnl], signed: true)} ₽ (источник=#{ev[:fill_source]}; допущения: #{assumptions})"
         when :attempt_recovered_unfilled
-          "[#{ev[:variant]}] Снят подвисший резерв #{ev[:ticker]} (#{ev[:reason]}; недельная попытка сохранена)"
+          "[#{ev[:variant]}] Снят подвисший резерв #{ev[:ticker]} (#{ev[:reason]}; дневная попытка сохранена)"
         else
           ev.inspect
         end

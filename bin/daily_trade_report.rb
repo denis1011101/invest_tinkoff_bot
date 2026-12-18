@@ -53,7 +53,9 @@ delivery = TradingLogic::DailyReportDelivery.new(state_path: STATE_PATH, archive
 client = build_client
 report = TradingLogic::DailyTradeReport.new(
   client: client, market_cache_path: MARKET_CACHE_PATH, logger: LOGGER,
-  strategy_log_path: File.join(ROOT, 'logs', 'current_strategy.log')
+  strategy_log_path: File.join(ROOT, 'logs', 'current_strategy.log'),
+  rocket_state_path: ENV.fetch('ROCKET_STATE_PATH', File.join(ROOT, 'tmp', 'rocket_state.json')),
+  rocket_signal_log_path: ENV.fetch('ROCKET_SIGNAL_LOG_PATH', File.join(ROOT, 'logs', 'rocket_signals.jsonl'))
 )
 
 unless dry_run || (bot && chat && !bot.to_s.empty? && !chat.to_s.empty?)

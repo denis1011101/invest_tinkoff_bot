@@ -171,7 +171,7 @@ RSpec.describe TradingLogic::Rocket::Runner do
         expect(state['variants']['main']['open_positions'].size).to eq(1)
         expect(state['variants']['sensitive']['open_positions'].size).to eq(1)
         expect(state['variants']['strict']['open_positions']).to be_empty
-        expect(state['variants']['strict']['attempts_by_week']).to be_empty
+        expect(state['variants']['strict']['attempts_by_day']).to be_empty
 
         # Main target is +1%, sensitive target is +0.8% -> different sell limits!
         main_pos = state['variants']['main']['open_positions'].first
@@ -195,7 +195,7 @@ RSpec.describe TradingLogic::Rocket::Runner do
     end
   end
 
-  it 'consumes the weekly attempt on an unfilled virtual buy order and blocks further buys that week' do
+  it 'consumes the daily attempt on an unfilled virtual buy order and blocks further buys that day' do
     Dir.mktmpdir do |dir|
       now = Time.utc(2026, 8, 17, 9, 0, 10)
       md = double('market_data')
@@ -217,10 +217,10 @@ RSpec.describe TradingLogic::Rocket::Runner do
       state = store.load
       expect(state['variants']['main']['open_positions']).to be_empty
       expect(state['variants']['main']['reserved_orders']).to be_empty
-      expect(state['variants']['main']['attempts_by_week']['2026-08-17']['status']).to eq('unfilled')
+      expect(state['variants']['main']['attempts_by_day']['2026-08-17']['status']).to eq('unfilled')
       expect(state['variants']['main']['stats']['unfilled_count']).to eq(1)
 
-      # 15 minutes later in the SAME week -> signal recorded, but NO new attempt!
+      # 15 minutes later on the SAME day -> signal recorded, but NO new attempt!
       later = now + (15 * 60)
       set_clock.call(later)
       allow(md).to receive(:candles_1m).and_return(spike_candles(now: later, base_price: 100, spike_close: 101.2, base_vol: 10, spike_vol: 60))
@@ -229,11 +229,11 @@ RSpec.describe TradingLogic::Rocket::Runner do
       expect(res2[:events].none? { |e| %i[buy_filled buy_unfilled].include?(e[:type]) }).to be(true)
 
       logged = File.readlines(signal_log.path).map { |line| JSON.parse(line) }
-      expect(logged.last['skip_reason']).to eq('weekly_attempt_used')
+      expect(logged.last['skip_reason']).to eq('daily_attempt_used')
     end
   end
 
-  it 'does not consume weekly attempt on observation-only rejection (wide spread) and deduplicates same-minute runs' do
+  it 'does not consume daily attempt on observation-only rejection (wide spread) and deduplicates same-minute runs' do
     Dir.mktmpdir do |dir|
       now = Time.utc(2026, 8, 17, 9, 0, 10)
       md = double('market_data')
@@ -247,7 +247,7 @@ RSpec.describe TradingLogic::Rocket::Runner do
       runner, store, = build_env(dir, now: now, market_data: md)
       res1 = runner.run
       expect(res1[:status]).to eq(:ok)
-      expect(store.load['variants']['main']['attempts_by_week']).to be_empty
+      expect(store.load['variants']['main']['attempts_by_day']).to be_empty
 
       # Re-run in the exact same minute -> duplicate skipped with zero market calls
       expect(md).not_to receive(:last_prices)
@@ -256,10 +256,10 @@ RSpec.describe TradingLogic::Rocket::Runner do
     end
   end
 
-  it 'enforces weekly rollover, no re-entry after sale in same week, no averaging, 2000 RUB ceiling, and between-runs exit even with stale cache' do
+  it 'enforces daily rollover on weekdays, no re-entry after sale same day, no averaging, and between-runs exit even with stale cache' do
     Dir.mktmpdir do |dir|
-      # Week 1: Friday 2026-08-14 12:00 MSK (09:00 UTC)
-      t1 = Time.utc(2026, 8, 14, 9, 0, 10)
+      # Day 1: Monday 2026-08-17 12:00 MSK (09:00 UTC)
+      t1 = Time.utc(2026, 8, 17, 9, 0, 10)
       md = double('market_data')
       allow(md).to receive(:last_prices).and_return(
         'FIGI_AAA' => { price: Rational(450), time: t1 },
@@ -289,7 +289,7 @@ RSpec.describe TradingLogic::Rocket::Runner do
         'FIGI_BBB' => { price: Rational(450), time: t2 }
       )
       exit_candles = [
-        make_candle(time: Time.utc(2026, 8, 14, 9, 2), close: 453, high: 455.0, volume: 40) # > 454.50 (main) and > 453.60 (sens), < 456.75 (strict)
+        make_candle(time: Time.utc(2026, 8, 17, 9, 2), close: 453, high: 455.0, volume: 40) # > 454.50 (main) and > 453.60 (sens), < 456.75 (strict)
       ]
       allow(md).to receive(:candles_1m).with(hash_including(figi: 'FIGI_AAA')).and_return(exit_candles)
       allow(md).to receive(:candles_1m).with(hash_including(figi: 'FIGI_BBB'))
@@ -300,15 +300,14 @@ RSpec.describe TradingLogic::Rocket::Runner do
       res2 = runner.run
       closed_variants = res2[:events].select { |e| e[:type] == :exit_filled }.map { |e| e[:variant] }
       expect(closed_variants).to contain_exactly('main', 'sensitive')
-      # Strict still holds AAA (not yet at +1.5%), main & sensitive closed AAA and did NOT re-enter BBB in the same week
+      # Strict still holds AAA (not yet at +1.5%), main & sensitive closed AAA and did NOT re-enter BBB on the SAME day
       state2 = store.load
       expect(state2['variants']['main']['open_positions']).to be_empty
       expect(state2['variants']['main']['closed_positions'].size).to eq(1)
       expect(state2['variants']['strict']['open_positions'].size).to eq(1)
 
-      # Week 2: Monday 2026-08-17 12:00 MSK (09:00 UTC) -> new week!
-      # Refresh caches for Week 2
-      t3 = Time.utc(2026, 8, 17, 9, 0, 10)
+      # Day 2: Tuesday 2026-08-18 12:00 MSK (09:00 UTC) -> next weekday allows a new attempt!
+      t3 = Time.utc(2026, 8, 18, 9, 0, 10)
       set_clock.call(t3)
       write_fresh_caches(dir, now: t3, tickers: %w[AAA BBB], prices: { 'AAA' => 450.0, 'BBB' => 450.0 })
       allow(md).to receive(:last_prices).and_return(
@@ -322,12 +321,12 @@ RSpec.describe TradingLogic::Rocket::Runner do
 
       runner.run
       state3 = store.load
-      # main & sensitive opened AAA again in Week 2; strict STILL holds AAA from Week 1 -> averaging BLOCKED!
+      # main & sensitive opened AAA again on Day 2; strict STILL holds AAA from Day 1 -> averaging BLOCKED!
       expect(state3['variants']['main']['open_positions'].size).to eq(1)
       expect(state3['variants']['strict']['open_positions'].size).to eq(1)
-      expect(state3['variants']['strict']['attempts_by_week'].keys).to eq(['2026-08-10'])
+      expect(state3['variants']['strict']['attempts_by_day'].keys).to eq(['2026-08-17'])
 
-      # Now strict gets a signal on BBB in Week 2 while holding AAA -> ALLOWED (new position while stuck exists!)
+      # Now strict gets a signal on BBB on Day 2 while holding AAA -> ALLOWED (new position while stuck exists!)
       t4 = t3 + 120
       set_clock.call(t4)
       allow(md).to receive(:candles_1m).with(hash_including(figi: 'FIGI_AAA')).and_return([])
@@ -350,7 +349,7 @@ RSpec.describe TradingLogic::Rocket::Runner do
         'FIGI_BBB' => { price: Rational(445), time: t5 }
       )
       allow(md).to receive(:candles_1m).with(hash_including(figi: 'FIGI_AAA'))
-                                       .and_return([make_candle(time: Time.utc(2026, 8, 17, 9, 4), close: 460, high: 460.0, volume: 30)])
+                                       .and_return([make_candle(time: Time.utc(2026, 8, 18, 9, 4), close: 460, high: 460.0, volume: 30)])
       allow(md).to receive(:candles_1m).with(hash_including(figi: 'FIGI_BBB')).and_return([])
       allow(md).to receive(:order_book).with(figi: 'FIGI_AAA', depth: 10).and_return(make_book(figi: 'FIGI_AAA', bid: 459.9, ask: 460.0, ts: t5))
 
@@ -401,8 +400,8 @@ RSpec.describe TradingLogic::Rocket::Runner do
 
       runner.run
       after_big = store.load
-      # main: 400 RUB lot exceeds remaining 200 RUB -> blocked, weekly attempt NOT spent
-      expect(after_big['variants']['main']['attempts_by_week']).to be_empty
+      # main: 400 RUB lot exceeds remaining 200 RUB -> blocked, daily attempt NOT spent
+      expect(after_big['variants']['main']['attempts_by_day']).to be_empty
       # strict & sensitive: had room -> bought BIG
       expect(after_big['variants']['strict']['open_positions'].map { |p| p['ticker'] }).to eq(['BIG'])
 
@@ -429,10 +428,10 @@ RSpec.describe TradingLogic::Rocket::Runner do
       # Seed an interrupted reservation from a crashed previous run
       state = store.default_state
       entry = {
-        'attempt_id' => 'a-crashed', 'week_key' => '2026-08-17', 'ticker' => 'AAA', 'figi' => 'FIGI_AAA',
+        'attempt_id' => 'a-crashed', 'day_key' => '2026-08-17', 'ticker' => 'AAA', 'figi' => 'FIGI_AAA',
         'reserved_cost' => '300', 'status' => 'submitted', 'submitted_at' => (now - 120).iso8601
       }
-      state['variants']['main']['attempts_by_week']['2026-08-17'] = entry.dup
+      state['variants']['main']['attempts_by_day']['2026-08-17'] = entry.dup
       state['variants']['main']['reserved_orders'] << entry
       store.save(state)
 
@@ -440,7 +439,7 @@ RSpec.describe TradingLogic::Rocket::Runner do
       expect(res[:events].any? { |e| e[:type] == :attempt_recovered_unfilled && e[:variant] == 'main' }).to be(true)
       reloaded = store.load
       expect(reloaded['variants']['main']['reserved_orders']).to be_empty
-      expect(reloaded['variants']['main']['attempts_by_week']['2026-08-17']['status']).to eq('unfilled')
+      expect(reloaded['variants']['main']['attempts_by_day']['2026-08-17']['status']).to eq('unfilled')
 
       # Busy lock -> skipped cleanly
       File.open(store.lock_path, File::RDWR | File::CREAT, 0o600) do |held|
@@ -545,7 +544,7 @@ RSpec.describe TradingLogic::Rocket::Runner do
 
       runner, store, signal_log, _cfg, set_clock = build_env(dir, now: t1, market_data: md, tickers: ['AAA'])
       runner.run
-      expect(store.load['variants']['main']['attempts_by_week']).to be_empty
+      expect(store.load['variants']['main']['attempts_by_day']).to be_empty
       logged = File.readlines(signal_log.path).map { |l| JSON.parse(l) }
       expect(logged.last['skip_reason']).to eq('pullback_too_deep')
 
@@ -563,7 +562,7 @@ RSpec.describe TradingLogic::Rocket::Runner do
       expect(unfilled.size).to eq(3)
       expect(unfilled.first[:reason]).to eq('confirm_book_older_than_submission')
       expect(store.load['variants']['main']['open_positions']).to be_empty
-      expect(store.load['variants']['main']['attempts_by_week']['2026-08-17']['status']).to eq('unfilled')
+      expect(store.load['variants']['main']['attempts_by_day']['2026-08-17']['status']).to eq('unfilled')
     end
   end
 
@@ -635,6 +634,23 @@ RSpec.describe TradingLogic::Rocket::Runner do
       res_check = runner.run
       expect(res_check[:events].none? { |e| e[:type] == :exit_filled }).to be(true)
       expect(store.load['variants']['main']['open_positions'].size).to eq(1)
+    end
+  end
+
+  it 'does not run or query market data on Saturdays and Sundays (Moscow time)' do
+    Dir.mktmpdir do |dir|
+      saturday_msk = Time.utc(2026, 8, 15, 9, 0, 10) # 12:00 MSK Saturday
+      sunday_msk = Time.utc(2026, 8, 16, 9, 0, 10)   # 12:00 MSK Sunday
+      md = double('market_data')
+      expect(md).not_to receive(:last_prices)
+      expect(md).not_to receive(:candles_1m)
+      expect(md).not_to receive(:order_book)
+
+      runner, _store, _log, _cfg, set_clock = build_env(dir, now: saturday_msk, market_data: md, tickers: ['AAA'])
+      expect(runner.run).to include(status: :weekend, skipped: true)
+
+      set_clock.call(sunday_msk)
+      expect(runner.run).to include(status: :weekend, skipped: true)
     end
   end
 end

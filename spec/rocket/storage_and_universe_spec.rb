@@ -61,6 +61,39 @@ RSpec.describe 'TradingLogic::Rocket storage, universe and read-only market data
         expect(store.with_lock { :acquired }).to eq(:acquired)
       end
     end
+
+    it 'seamlessly migrates legacy attempts_by_week state files to attempts_by_day on load' do
+      Dir.mktmpdir do |dir|
+        state_path = File.join(dir, 'rocket_state.json')
+        store = described_class.new(state_path: state_path, lock_path: File.join(dir, 'rocket.lock'))
+
+        legacy = {
+          'schema_version' => 1,
+          'mode' => 'virtual_simulation',
+          'last_run_minute' => '2026-12-18T19:00+03:00',
+          'last_run_at' => '2026-12-18T16:00:00Z',
+          'price_history' => [],
+          'variants' => %w[main sensitive strict].to_h do |key|
+            legacy_week = { '2026-12-14' => { 'ticker' => 'VKCO', 'status' => 'filled', 'submitted_at' => '2026-12-16T09:00:00Z' } }
+            [key, {
+              'attempts_by_week' => key == 'main' ? legacy_week : {},
+              'reserved_orders' => [],
+              'open_positions' => [],
+              'closed_positions' => [],
+              'attempts' => [],
+              'signal_cooldowns' => {},
+              'stats' => { 'signals_count' => 0, 'attempts_count' => 0, 'filled_count' => 0, 'unfilled_count' => 0, 'closed_count' => 0 }
+            }]
+          end
+        }
+        File.write(state_path, JSON.generate(legacy))
+
+        loaded = store.load
+        expect(loaded['variants']['main']['attempts_by_day'].keys).to eq(['2026-12-16'])
+        expect(loaded['variants']['main']['attempts_by_day']['2026-12-16']['ticker']).to eq('VKCO')
+        expect(loaded['variants']['sensitive']['attempts_by_day']).to eq({})
+      end
+    end
   end
 
   describe TradingLogic::Rocket::Universe do
@@ -183,8 +216,8 @@ RSpec.describe 'TradingLogic::Rocket storage, universe and read-only market data
       prices = md.last_prices(%w[F1 F2])
       expect(prices['F1'][:price]).to eq(Rational(201, 2))
 
-      # >23h range triggers chunking into 2 requests and deduplication
-      candles = md.candles_1m(figi: 'F1', from: Time.utc(2026, 8, 16, 8, 0), to: Time.utc(2026, 8, 17, 9, 0))
+      # >23h range across Mon-Tue triggers chunking into 2 requests and deduplication
+      candles = md.candles_1m(figi: 'F1', from: Time.utc(2026, 8, 17, 8, 0), to: Time.utc(2026, 8, 18, 9, 0))
       expect(candles.size).to eq(1)
 
       book = md.order_book(figi: 'F1', depth: 10)
@@ -210,10 +243,10 @@ RSpec.describe 'TradingLogic::Rocket storage, universe and read-only market data
       expect(failed[:candles]).to be_empty
       expect(failed[:safe_checked_until]).to be_nil
 
-      # Multi-chunk: first chunk succeeds, second fails -> safe_checked_until stops at end of chunk 1
-      t0 = Time.utc(2026, 8, 16, 8, 0)
+      # Multi-chunk across Mon-Tue: first chunk succeeds, second fails -> safe_checked_until stops at end of chunk 1
+      t0 = Time.utc(2026, 8, 17, 8, 0)
       t1 = t0 + described_class::MAX_1M_CHUNK_SEC
-      t2 = Time.utc(2026, 8, 17, 9, 0)
+      t2 = Time.utc(2026, 8, 18, 9, 0)
       call_count = 0
       allow(grpc_md).to receive(:candles) do
         call_count += 1

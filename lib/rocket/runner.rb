@@ -59,8 +59,13 @@ module TradingLogic
       def execute_locked
         now = @clock.call.utc
         minute_key = Clock.minute_key(now)
-        week_key = Clock.week_key(now)
+        day_key = Clock.day_key(now)
         state = @state_store.load
+
+        if Clock.weekend?(now)
+          @logger&.info("Rocket: weekend #{day_key} (MSK) skipped")
+          return { status: :weekend, day_key: day_key, skipped: true, now: now, events: [], state: state, quotes: {} }
+        end
 
         if state['last_run_minute'] == minute_key
           @logger&.info("Rocket: duplicate minute #{minute_key} skipped")
@@ -71,12 +76,12 @@ module TradingLogic
         universe = load_universe(now)
         quotes = fetch_batch_quotes(state, universe)
 
-        # В симуляции сопровождение открытых позиций идёт даже при исчерпанной попытке,
-        # после смены недели или при устаревшем кэше универсума.
+        # В симуляции сопровождение открытых позиций идёт в рабочие дни даже при исчерпанной
+        # дневной попытке, после смены дня или при устаревшем кэше универсума.
         events.concat(accompany_open_positions!(state, quotes: quotes, now: now)) unless @signals_only
 
         if universe[:ok]
-          scan_candidates!(state, universe: universe[:instruments], quotes: quotes, now: now, week_key: week_key, events: events)
+          scan_candidates!(state, universe: universe[:instruments], quotes: quotes, now: now, day_key: day_key, events: events)
         else
           @logger&.warn("Rocket: entry scan skipped — universe unavailable (#{universe[:reason]})")
         end
@@ -87,7 +92,7 @@ module TradingLogic
         @state_store.save(state)
 
         result = {
-          status: :ok, skipped: false, now: now, week_key: week_key,
+          status: :ok, skipped: false, now: now, day_key: day_key,
           universe: universe, quotes: quotes, events: events, state: state
         }
         notify_if_needed(result) unless @signals_only
@@ -99,13 +104,8 @@ module TradingLogic
         @config.variants.each do |variant|
           recovered = Ledger.recover_interrupted_reservations!(state['variants'][variant.key], now: now)
           recovered.each do |ord|
-            events << {
-              type: :attempt_recovered_unfilled,
-              variant: variant.key,
-              ticker: ord['ticker'],
-              figi: ord['figi'],
-              reason: 'interrupted_previous_run'
-            }
+            events << { type: :attempt_recovered_unfilled, variant: variant.key,
+                        ticker: ord['ticker'], figi: ord['figi'], reason: 'interrupted_previous_run' }
           end
         end
         events
@@ -193,13 +193,13 @@ module TradingLogic
         pos['last_exit_checked_at'] = checked_until.utc.iso8601
       end
 
-      def scan_candidates!(state, universe:, quotes:, now:, week_key:, events:)
+      def scan_candidates!(state, universe:, quotes:, now:, day_key:, events:)
         candidates = select_prefilter_candidates(state, universe: universe, quotes: quotes, now: now)
         record_price_snapshot!(state, quotes: quotes, now: now)
         return unless Clock.in_session?(now)
 
         candidates.each do |item|
-          process_candidate!(state, item: item, now: now, week_key: week_key, events: events)
+          process_candidate!(state, item: item, now: now, day_key: day_key, events: events)
         end
       end
 
@@ -255,7 +255,7 @@ module TradingLogic
         state['price_history'] << { 'at' => now.utc.iso8601, 'prices' => prices } unless prices.empty?
       end
 
-      def process_candidate!(state, item:, now:, week_key:, events:)
+      def process_candidate!(state, item:, now:, day_key:, events:)
         lookback_sec = (@config.baseline_minutes + @config.window_minutes + @config.max_ref_gap_min + 5) * Clock::MINUTE
         candles = @market_data.candles_1m(figi: item[:figi], from: now - lookback_sec, to: now)
         metrics = Model.evaluate_signal(candles: candles, now: now, config: @config)
@@ -278,11 +278,11 @@ module TradingLogic
 
         submissions = evaluate_matching_variants(
           state, matching: matching, item: item, info: info, book: book,
-                 metrics: metrics, market_gate: market_gate, now: now, week_key: week_key, events: events
+                 metrics: metrics, market_gate: market_gate, now: now, day_key: day_key, events: events
         )
         execute_submissions!(
           state, submissions: submissions, item: item, info: info,
-                 week_key: week_key, signal_candle_time: metrics[:candle_time], events: events
+                 day_key: day_key, signal_candle_time: metrics[:candle_time], events: events
         )
       end
 
@@ -298,12 +298,12 @@ module TradingLogic
         { ok: true, book_check: book_check }
       end
 
-      def evaluate_matching_variants(state, matching:, item:, info:, book:, metrics:, market_gate:, now:, week_key:, events:)
+      def evaluate_matching_variants(state, matching:, item:, info:, book:, metrics:, market_gate:, now:, day_key:, events:)
         submissions = []
         matching.each do |variant|
           v_state = state['variants'][variant.key]
           decision = decide_variant_entry(v_state, variant: variant, item: item, info: info, book: book,
-                                                   market_gate: market_gate, week_key: week_key)
+                                                   market_gate: market_gate, day_key: day_key)
           log_signal_if_due!(v_state, variant: variant, item: item, metrics: metrics,
                                       market_gate: market_gate, decision: decision, now: now, events: events)
           submissions << { variant: variant, variant_state: v_state, plan: decision[:plan] } if decision[:eligible]
@@ -311,8 +311,8 @@ module TradingLogic
         submissions
       end
 
-      def decide_variant_entry(v_state, variant:, item:, info:, book:, market_gate:, week_key:)
-        return { eligible: false, skip_reason: 'weekly_attempt_used' } if Ledger.week_attempt_used?(v_state, week_key)
+      def decide_variant_entry(v_state, variant:, item:, info:, book:, market_gate:, day_key:)
+        return { eligible: false, skip_reason: 'daily_attempt_used' } if Ledger.day_attempt_used?(v_state, day_key)
         if Ledger.holds_instrument?(v_state, ticker: item[:ticker], figi: item[:figi])
           return { eligible: false, skip_reason: 'already_open_instrument' }
         end
@@ -354,25 +354,20 @@ module TradingLogic
                     skip_reason: decision[:skip_reason] }
       end
 
-      def execute_submissions!(state, submissions:, item:, info:, week_key:, signal_candle_time:, events:)
+      def execute_submissions!(state, submissions:, item:, info:, day_key:, signal_candle_time:, events:)
         return if submissions.empty?
 
         submit_time = @clock.call.utc
         reserved = submissions.map do |sub|
           attempt_id = Ledger.reserve_attempt!(
             sub[:variant_state],
-            week_key: week_key,
-            ticker: item[:ticker],
-            figi: item[:figi],
-            plan: sub[:plan],
-            ceiling: @config.cost_ceiling,
-            now: submit_time,
-            signal_candle_time: signal_candle_time
+            day_key: day_key, ticker: item[:ticker], figi: item[:figi], plan: sub[:plan],
+            ceiling: @config.cost_ceiling, now: submit_time, signal_candle_time: signal_candle_time
           )
           sub.merge(attempt_id: attempt_id, submitted_at: submit_time)
         end
 
-        # Фиксируем расход недельной попытки и резерв на диске ДО ожидания исполнения.
+        # Фиксируем расход дневной попытки и резерв на диске ДО ожидания исполнения.
         @state_store.save(state)
 
         @sleeper.call(@config.fill_delay_sec) if @config.fill_delay_sec.positive?
@@ -380,11 +375,11 @@ module TradingLogic
         confirm_now = @clock.call.utc
 
         reserved.each do |sub|
-          resolve_submission!(sub, confirm_book: confirm_book, info: info, week_key: week_key, now: confirm_now, events: events)
+          resolve_submission!(sub, confirm_book: confirm_book, info: info, day_key: day_key, now: confirm_now, events: events)
         end
       end
 
-      def resolve_submission!(sub, confirm_book:, info:, week_key:, now:, events:)
+      def resolve_submission!(sub, confirm_book:, info:, day_key:, now:, events:)
         plan = sub[:plan]
         fill = Model.simulate_buy_fill(
           book: confirm_book, limit_buy_price: plan[:limit_buy_price],
@@ -393,7 +388,7 @@ module TradingLogic
         )
         if fill[:status] == 'unfilled'
           Ledger.finalize_attempt_unfilled!(
-            sub[:variant_state], week_key: week_key, attempt_id: sub[:attempt_id],
+            sub[:variant_state], day_key: day_key, attempt_id: sub[:attempt_id],
                                  reason: fill[:reason], now: now
           )
           events << {
@@ -409,7 +404,7 @@ module TradingLogic
           tick: info.min_price_increment, fee_rate: @config.fee_rate
         )
         pos = Ledger.finalize_attempt_filled!(
-          sub[:variant_state], week_key: week_key, attempt_id: sub[:attempt_id],
+          sub[:variant_state], day_key: day_key, attempt_id: sub[:attempt_id],
                                fill: fill, sell_plan: sell_plan, instrument: info, now: now
         )
         events << {

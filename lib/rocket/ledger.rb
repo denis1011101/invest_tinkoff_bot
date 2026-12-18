@@ -8,13 +8,13 @@ require_relative 'money'
 module TradingLogic
   module Rocket
     # Учёт и инварианты одного независимого варианта симуляции:
-    # недельная попытка (с понедельника по Москве), потолок себестоимости с учётом резервов,
+    # дневная попытка (рабочие дни пн–пт по Москве), потолок себестоимости с учётом резервов,
     # запрет усреднения, открытые и закрытые виртуальные позиции.
     module Ledger
       module_function
 
-      def week_attempt_used?(v_state, week_key)
-        v_state['attempts_by_week'].key?(week_key)
+      def day_attempt_used?(v_state, day_key)
+        v_state['attempts_by_day'].key?(day_key)
       end
 
       def open_cost(v_state)
@@ -59,16 +59,16 @@ module TradingLogic
         v_state['stats']['signals_count'] = v_state['stats'].fetch('signals_count', 0).to_i + 1
       end
 
-      # Резервирует и СРАЗУ расходует недельную попытку до проверки исполнения.
-      def reserve_attempt!(v_state, week_key:, ticker:, figi:, plan:, ceiling:, now:, signal_candle_time:)
-        raise ArgumentError, "weekly attempt already used for #{week_key}" if week_attempt_used?(v_state, week_key)
+      # Резервирует и СРАЗУ расходует дневную попытку до проверки исполнения.
+      def reserve_attempt!(v_state, day_key:, ticker:, figi:, plan:, ceiling:, now:, signal_candle_time:)
+        raise ArgumentError, "daily attempt already used for #{day_key}" if day_attempt_used?(v_state, day_key)
         raise ArgumentError, "averaging forbidden for #{ticker}" if holds_instrument?(v_state, ticker: ticker, figi: figi)
         raise ArgumentError, 'cost ceiling exceeded' if committed_cost(v_state) + plan[:reserved_cost] > ceiling
 
         attempt_id = SecureRandom.uuid
         entry = {
           'attempt_id' => attempt_id,
-          'week_key' => week_key,
+          'day_key' => day_key,
           'ticker' => ticker,
           'figi' => figi,
           'requested_lots' => plan[:lots],
@@ -79,17 +79,17 @@ module TradingLogic
           'signal_candle_time' => signal_candle_time.utc.iso8601,
           'status' => 'submitted'
         }
-        v_state['attempts_by_week'][week_key] = entry.dup
+        v_state['attempts_by_day'][day_key] = entry.dup
         v_state['reserved_orders'] << entry
         v_state['stats']['attempts_count'] = v_state['stats'].fetch('attempts_count', 0).to_i + 1
         attempt_id
       end
 
-      def finalize_attempt_filled!(v_state, week_key:, attempt_id:, fill:, sell_plan:, instrument:, now:)
+      def finalize_attempt_filled!(v_state, day_key:, attempt_id:, fill:, sell_plan:, instrument:, now:)
         effective_now = fill[:filled_at] || now
         remove_reserved!(v_state, attempt_id)
-        attempt = update_week_attempt!(
-          v_state, week_key,
+        attempt = update_day_attempt!(
+          v_state, day_key,
           'status' => fill[:status],
           'resolved_at' => Clock.iso8601(effective_now),
           'filled_lots' => fill[:filled_lots],
@@ -104,17 +104,17 @@ module TradingLogic
         v_state['stats']['filled_count'] = v_state['stats'].fetch('filled_count', 0).to_i + 1
 
         position = build_open_position(
-          attempt_id: attempt_id, week_key: week_key, fill: fill, sell_plan: sell_plan,
+          attempt_id: attempt_id, day_key: day_key, fill: fill, sell_plan: sell_plan,
           instrument: instrument, now: effective_now
         )
         v_state['open_positions'] << position
         position
       end
 
-      def finalize_attempt_unfilled!(v_state, week_key:, attempt_id:, reason:, now:, details: {})
+      def finalize_attempt_unfilled!(v_state, day_key:, attempt_id:, reason:, now:, details: {})
         remove_reserved!(v_state, attempt_id)
-        attempt = update_week_attempt!(
-          v_state, week_key,
+        attempt = update_day_attempt!(
+          v_state, day_key,
           { 'status' => 'unfilled', 'reason' => reason.to_s, 'resolved_at' => now.utc.iso8601 }.merge(details)
         )
         v_state['attempts'] << attempt.dup
@@ -123,15 +123,16 @@ module TradingLogic
       end
 
       # Зачищает подвисшие резервы после аварийного обрыва предыдущего процесса:
-      # недельная попытка остаётся израсходованной, а резерв себестоимости освобождается.
+      # дневная попытка остаётся израсходованной, а резерв себестоимости освобождается.
       def recover_interrupted_reservations!(v_state, now:)
         return [] if v_state['reserved_orders'].empty?
 
         recovered = v_state['reserved_orders'].dup
         recovered.each do |ord|
+          day_key = ord['day_key'] || day_key_from_entry(ord, fallback: now)
           finalize_attempt_unfilled!(
             v_state,
-            week_key: ord['week_key'],
+            day_key: day_key,
             attempt_id: ord['attempt_id'],
             reason: 'interrupted_previous_run',
             now: now
@@ -217,11 +218,21 @@ module TradingLogic
         }
       end
 
-      def build_open_position(attempt_id:, week_key:, fill:, sell_plan:, instrument:, now:)
+      def latest_quotes_from_history(state)
+        prices = Array(state['price_history']).last&.fetch('prices', nil)
+        return {} unless prices.is_a?(Hash)
+
+        prices.each_with_object({}) do |(figi, raw_price), map|
+          r = Money.to_r(raw_price)
+          map[figi] = { price: r } if r&.positive?
+        end
+      end
+
+      def build_open_position(attempt_id:, day_key:, fill:, sell_plan:, instrument:, now:)
         {
           'position_id' => SecureRandom.uuid,
           'attempt_id' => attempt_id,
-          'week_key' => week_key,
+          'day_key' => day_key,
           'ticker' => instrument.ticker,
           'figi' => instrument.figi,
           'lots' => fill[:filled_lots],
@@ -247,13 +258,20 @@ module TradingLogic
         v_state['reserved_orders'].reject! { |ord| ord['attempt_id'] == attempt_id }
       end
 
-      def update_week_attempt!(v_state, week_key, fields)
-        entry = (v_state['attempts_by_week'][week_key] ||= { 'week_key' => week_key })
+      def update_day_attempt!(v_state, day_key, fields)
+        entry = (v_state['attempts_by_day'][day_key] ||= { 'day_key' => day_key })
         entry.merge!(fields)
         entry
       end
 
-      private_class_method :build_open_position, :remove_reserved!, :update_week_attempt!, :position_unrealized
+      def day_key_from_entry(entry, fallback:)
+        Time.parse(entry['submitted_at'].to_s).then { |t| Clock.day_key(t) }
+      rescue ArgumentError
+        Clock.day_key(fallback)
+      end
+
+      private_class_method :build_open_position, :remove_reserved!, :update_day_attempt!,
+                           :day_key_from_entry, :position_unrealized
     end
   end
 end

@@ -30,11 +30,21 @@ RSpec.describe 'TradingLogic::Rocket core' do
   end
 
   describe TradingLogic::Rocket::Clock do
-    it 'rolls calendar week on Monday 00:00 Moscow time (+03:00)' do
-      # 2026-08-16 is Sunday
-      sunday_late_msk = Time.utc(2026, 8, 16, 20, 59, 59)  # 23:59:59 MSK
+    it 'computes Moscow day_key, detects weekends (Sat/Sun MSK) and rolls week on Monday MSK' do
+      friday_late_msk = Time.utc(2026, 8, 14, 20, 59, 59)  # 23:59:59 MSK Friday
+      saturday_start_msk = Time.utc(2026, 8, 14, 21, 0, 0) # 00:00:00 MSK Saturday
+      sunday_late_msk = Time.utc(2026, 8, 16, 20, 59, 59)  # 23:59:59 MSK Sunday
       monday_start_msk = Time.utc(2026, 8, 16, 21, 0, 0)   # 00:00:00 MSK Monday 2026-08-17
 
+      expect(described_class.day_key(friday_late_msk)).to eq('2026-08-14')
+      expect(described_class.day_key(saturday_start_msk)).to eq('2026-08-15')
+      expect(described_class.weekend?(friday_late_msk)).to be(false)
+      expect(described_class.weekend?(saturday_start_msk)).to be(true)
+      expect(described_class.weekend?(sunday_late_msk)).to be(true)
+      expect(described_class.weekend?(monday_start_msk)).to be(false)
+
+      expect(described_class.in_session?(Time.utc(2026, 8, 15, 9, 0))).to be(false)
+      expect(described_class.session_possible?(Time.utc(2026, 8, 15, 7, 0), Time.utc(2026, 8, 16, 15, 0))).to be(false)
       expect(described_class.week_key(sunday_late_msk)).to eq('2026-08-10')
       expect(described_class.week_key(monday_start_msk)).to eq('2026-08-17')
     end

@@ -82,7 +82,7 @@ runner = TradingLogic::Rocket::Runner.new(
 begin
   result = runner.run
   case result[:status]
-  when :locked, :duplicate_minute
+  when :locked, :duplicate_minute, :weekend
     exit 0
   when :ok
     if options[:signals_only]

@@ -3,6 +3,8 @@
 require 'fileutils'
 require 'json'
 require 'securerandom'
+require 'time'
+require_relative 'clock'
 require_relative 'config'
 require_relative 'money'
 
@@ -49,7 +51,8 @@ module TradingLogic
         raise CorruptedStateError, "state file is empty: #{@state_path}" if raw.strip.empty?
 
         data = JSON.parse(raw)
-        validate_state!(data)
+        validate_state!(data, allow_legacy_weekly: true)
+        migrate_weekly_to_daily!(data)
         data
       rescue JSON::ParserError, SystemCallError, IOError => e
         raise CorruptedStateError, "failed to read state #{@state_path}: #{e.class}: #{e.message}"
@@ -87,7 +90,7 @@ module TradingLogic
 
       def default_variant_state
         {
-          'attempts_by_week' => {},
+          'attempts_by_day' => {},
           'reserved_orders' => [],
           'open_positions' => [],
           'closed_positions' => [],
@@ -105,7 +108,7 @@ module TradingLogic
 
       private
 
-      def validate_state!(data)
+      def validate_state!(data, allow_legacy_weekly: false)
         corrupt!('root must be a JSON object') unless data.is_a?(Hash)
         corrupt!("unsupported schema_version=#{data['schema_version'].inspect}") unless data['schema_version'] == SCHEMA_VERSION
         corrupt!('price_history must be an Array') unless data['price_history'].is_a?(Array)
@@ -114,12 +117,16 @@ module TradingLogic
         @variant_keys.each do |key|
           v_state = data['variants'][key]
           corrupt!("missing variant state for #{key.inspect}") unless v_state.is_a?(Hash)
-          validate_variant_state!(key, v_state)
+          validate_variant_state!(key, v_state, allow_legacy_weekly: allow_legacy_weekly)
         end
       end
 
-      def validate_variant_state!(key, v_state)
-        %w[attempts_by_week signal_cooldowns stats].each do |field|
+      def validate_variant_state!(key, v_state, allow_legacy_weekly: false)
+        has_attempts_map = v_state['attempts_by_day'].is_a?(Hash) ||
+                           (allow_legacy_weekly && v_state['attempts_by_week'].is_a?(Hash))
+        corrupt!("variant #{key}.attempts_by_day must be a Hash") unless has_attempts_map
+
+        %w[signal_cooldowns stats].each do |field|
           corrupt!("variant #{key}.#{field} must be a Hash") unless v_state[field].is_a?(Hash)
         end
         %w[reserved_orders open_positions closed_positions attempts].each do |field|
@@ -128,6 +135,29 @@ module TradingLogic
 
         validate_cost_entries!(key, 'open_positions', v_state['open_positions'], 'buy_total_cost')
         validate_cost_entries!(key, 'reserved_orders', v_state['reserved_orders'], 'reserved_cost')
+      end
+
+      # Бесшовная миграция состояния со старого недельного ключа attempts_by_week на дневной attempts_by_day.
+      def migrate_weekly_to_daily!(data)
+        @variant_keys.each do |key|
+          v_state = data['variants'][key]
+          next if v_state['attempts_by_day'].is_a?(Hash)
+
+          by_day = {}
+          legacy_entries = Array(v_state['attempts']) + Array(v_state['attempts_by_week']&.values)
+          legacy_entries.each do |entry|
+            next unless entry.is_a?(Hash)
+
+            submitted = entry['submitted_at']
+            next if submitted.to_s.strip.empty?
+
+            day = Clock.day_key(Time.parse(submitted.to_s))
+            by_day[day] = entry.merge('day_key' => day)
+          rescue ArgumentError
+            next
+          end
+          v_state['attempts_by_day'] = by_day
+        end
       end
 
       def validate_cost_entries!(key, list_name, list, cost_field)
