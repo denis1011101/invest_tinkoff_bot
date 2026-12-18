@@ -107,6 +107,7 @@ TRADING_SCHEDULE_CACHE_PATH = File.expand_path('../tmp/trading_schedules_cache.j
 state = nil
 
 begin
+  TradingLogic::RocketLive::Guard.load!
   accounts = client.grpc_users.accounts
   account_id = accounts.accounts.first.id or abort('no accounts')
 
@@ -200,6 +201,8 @@ begin
     up_positions = nil
     up_positions_loaded = false
     universe.each do |it| # rubocop:disable Metrics/BlockLength
+      next if TradingLogic::RocketLive::Guard.reserved?(it[:figi])
+
       helpers = TradingLogic::StrategyHelpers
       if helpers.acted_today?(state, 'last_buy', it[:ticker])
         helpers.log_buy_funnel(

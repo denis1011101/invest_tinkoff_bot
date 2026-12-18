@@ -6,6 +6,7 @@ require 'securerandom'
 require 'time'
 require_relative 'utils'
 require_relative 'position_sizing'
+require_relative 'rocket_live/state'
 
 module TradingLogic
   module StrategyHelpers # rubocop:disable Metrics/ModuleLength
@@ -322,8 +323,8 @@ module TradingLogic
         )
       end
 
-      figi = share[:figi]
-      lot  = share[:lot]
+      figi, lot = share.values_at(:figi, :lot)
+      return if RocketLive::Guard.reserved?(figi)
 
       if instrument_quarantined?(state, figi)
         logger&.debug("skip #{ticker} (figi=#{figi}) — quarantined after permanent broker reject")
@@ -680,9 +681,9 @@ module TradingLogic
       return false unless active_sell_figis
 
       port = client.grpc_operations.portfolio(account_id: account_id)
-      positions = port.positions
-      positions.each do |p| # rubocop:disable Metrics/BlockLength
+      port.positions.each do |p| # rubocop:disable Metrics/BlockLength
         figi = p.figi
+        next if RocketLive::Guard.reserved?(figi)
 
         # Пропускаем не-акции (валюта, облигации, фонды)
         if p.respond_to?(:instrument_type)
@@ -770,19 +771,21 @@ module TradingLogic
       end
     end
 
+    def equity_position?(position)
+      !position.respond_to?(:instrument_type) || position.instrument_type.to_s.upcase.include?('SHARE')
+    end
+
     def try_force_exit_position!(client, logic, account_id, position, state: nil, active_sell_figis: nil,
                                  figi_cache: {}, logger: nil, trading_schedule_cache_path: nil)
       figi = position.figi
+      return false if RocketLive::Guard.reserved?(figi)
 
       if active_sell_figis.nil?
         active_sell_figis = guarded_active_sell_figis(client, account_id, context: 'FORCE SELL', logger: logger)
         return false unless active_sell_figis
       end
 
-      if position.respond_to?(:instrument_type)
-        inst_type = position.instrument_type.to_s.upcase
-        return unless inst_type.include?('SHARE')
-      end
+      return unless equity_position?(position)
 
       qty_units = position.quantity.units.to_i
       return if qty_units <= 0
@@ -1335,7 +1338,7 @@ module TradingLogic
 
       filled = daily_buy_total(state)
       reserved = pending_buy_reserved_total(state)
-      committed = filled + reserved
+      committed = filled + reserved + RocketLive::Guard.daily_reserve(today_key)
       planned = planned_buy_value.to_f
       return true if (committed + planned) <= max_daily_rub
 
@@ -2313,6 +2316,7 @@ module TradingLogic
 
         figi = order_figi(order)
         next if figi.empty?
+        next if RocketLive::Guard.reserved?(figi)
 
         ticker = resolve_ticker_for_sell(client, figi: figi, figi_cache: figi_cache, logger: logger)
         next unless ticker
