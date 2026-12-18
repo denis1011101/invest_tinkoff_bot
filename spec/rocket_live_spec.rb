@@ -131,7 +131,7 @@ RSpec.describe TradingLogic::RocketLive do
 
   it 'replaces only the unsold balance of an expired day order' do
     run_worker
-    @time += 86_400
+    @time += 3 * 86_400 # Next weekday (Monday 2026-12-21)
     allow(client).to receive(:lookup).and_return(report('SELL', 'CANCELLED', 1))
     allow(client).to receive(:available_shares).and_return(1)
     sale['lotsRequested'] = '1'
@@ -200,5 +200,42 @@ RSpec.describe TradingLogic::RocketLive do
     allow(client).to receive(:estimate).and_return([483.10r, 17r, 500.1r])
     run_worker
     expect(requests).to be_empty
+  end
+
+  it 'skips Saturdays and Sundays (Moscow time) completely without calling the broker' do
+    expect(client).not_to receive(:account)
+    @time = Time.utc(2026, 12, 19, 9, 0, 15) # Saturday 12:00 MSK
+    worker.run([signal])
+
+    @time = Time.utc(2026, 12, 20, 9, 0, 15) # Sunday 12:00 MSK
+    worker.run([signal])
+    expect(store.read['phase']).to eq('armed')
+  end
+
+  it 'rearms automatically on the next weekday in daily mode, archiving finished trades and skipping weekends' do
+    daily_worker = live::Worker.new(store: store, broker: client, market: market, clock: -> { @time }, daily: true)
+
+    # Friday 2026-12-18: buy unfilled -> stays unfilled for the rest of Friday
+    buy.merge!(report('BUY', 'CANCELLED', 0))
+    daily_worker.run([signal])
+    expect(store.read['phase']).to eq('unfilled')
+
+    @time = Time.utc(2026, 12, 18, 13, 0, 15) # Same Friday
+    daily_worker.run([signal])
+    expect(store.read['phase']).to eq('unfilled')
+    expect(requests.size).to eq(1)
+
+    # Saturday 2026-12-19 & Sunday 2026-12-20: must NOT rearm on weekends
+    @time = Time.utc(2026, 12, 19, 9, 0, 15)
+    daily_worker.run([])
+    expect(store.read['phase']).to eq('unfilled')
+
+    # Monday 2026-12-21: next weekday -> archives Friday attempt and rearms!
+    @time = Time.utc(2026, 12, 21, 7, 10, 15)
+    daily_worker.run([])
+    rearmed = store.read
+    expect(rearmed['phase']).to eq('armed')
+    expect(rearmed['history'].size).to eq(1)
+    expect(rearmed['history'].first).to include('phase' => 'unfilled', 'ticker' => 'TEST', 'buy_day_msk' => '2026-12-18')
   end
 end

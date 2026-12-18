@@ -1,5 +1,5 @@
 [Unit]
-Description=Rocket sensitive single live trade, maximum 500 RUB
+Description=Rocket sensitive live trade (weekdays, daily limit, max 500 RUB)
 After=network-online.target
 ConditionPathExists=/var/lib/invest_tinkoff_bot/rocket-once.json
 
@@ -10,5 +10,6 @@ UMask=0077
 WorkingDirectory=/root/apps/invest_tinkoff_bot
 Environment=GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/ssl/invest_bot/roots_with_ru.pem
 Environment=ROCKET_LIVE_ONCE=sensitive-500
+Environment=ROCKET_LIVE_DAILY=1
 ExecStart=/root/apps/invest_tinkoff_bot/bin/systemd_exec ruby bin/rocket_live.rb --run
 TimeoutStartSec=40s

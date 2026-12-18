@@ -8,7 +8,7 @@ require 'uri'
 require_relative 'utils'
 require_relative 'trade_execution_extractor'
 require_relative 'strategy_log_summary'
-require_relative 'rocket/daily_summary'
+require_relative 'rocket_live/daily_summary'
 # StrategyHelpers использовался и раньше (build_figi_ticker_map), но подтягивался
 # только через точку входа — при загрузке одного daily_trade_report был NameError.
 require_relative 'strategy_helpers'
@@ -23,7 +23,7 @@ module TradingLogic
     Config = Struct.new(:offset, :time_label, :cutoff, :index, :operation_lookback_days, keyword_init: true)
     def initialize(client:, account_id: nil, now: Time.now.utc, config: self.class.config_from_env,
                    market_cache_path: nil, strategy_log_path: nil,
-                   rocket_state_path: nil, rocket_signal_log_path: nil, logger: nil)
+                   rocket_live_state_path: nil, rocket_live_signal_log_path: nil, logger: nil)
       @client = client
       @account_id = account_id
       @now = now.utc
@@ -32,9 +32,11 @@ module TradingLogic
       @ticker_cache = {}
       @logger = logger
       @strategy_log = StrategyLogSummary.new(path: strategy_log_path, logger: logger) if strategy_log_path
-      return unless rocket_state_path
+      return unless rocket_live_state_path
 
-      @rocket_summary = Rocket::DailySummary.new(state_path: rocket_state_path, signal_log_path: rocket_signal_log_path, logger: logger)
+      @rocket_live_summary = RocketLive::DailySummary.new(
+        state_path: rocket_live_state_path, signal_log_path: rocket_live_signal_log_path, logger: logger
+      )
     end
 
     def self.config_from_env(env = ENV)
@@ -85,12 +87,12 @@ module TradingLogic
       portfolio = current ? portfolio_snapshot : { ok: false, reason: :historical }
       balance = current ? balance_snapshot : { ok: false, reason: :historical }
       strategy_log = @strategy_log&.build(from: from_utc, to: to_utc)
-      rocket = @rocket_summary&.build_with_client(client: @client, from: from_utc, to: to_utc, current: current)
+      rocket_live = @rocket_live_summary&.build_with_client(client: @client, from: from_utc, to: to_utc, current: current)
       text = ([format_message(day, aggregates, index, portfolio, balance, trades)] +
-        StrategyLogSummary.format(strategy_log) + Rocket::DailySummary.format(rocket)).join("\n")
+        StrategyLogSummary.format(strategy_log) + RocketLive::DailySummary.format(rocket_live)).join("\n")
       { day: day.iso8601, text: text, aggregates: aggregates, index: index, portfolio: portfolio,
         balance: balance, window_from: from_utc.iso8601, window_to: to_utc.iso8601,
-        trades: structured_trades(trades), strategy_log: strategy_log, rocket: rocket }
+        trades: structured_trades(trades), strategy_log: strategy_log, rocket_live: rocket_live }
     rescue TradeExecutionExtractor::ExtractionError => e
       raise BrokerError, e.message
     end

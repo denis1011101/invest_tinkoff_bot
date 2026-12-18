@@ -5,6 +5,7 @@ require 'fileutils'
 require 'securerandom'
 require 'time'
 require 'digest'
+require_relative '../rocket/clock'
 
 module TradingLogic
   module RocketLive
@@ -28,6 +29,8 @@ module TradingLogic
           raise 'Missing instrument' if data.fetch('figi').empty?
           raise 'Invalid reservation' unless Rational(data.fetch('cost')).between?(0.01r, 500)
         end
+        raise 'Invalid history' if data.key?('history') && !data['history'].is_a?(Array)
+
         data
       end
 
@@ -35,7 +38,7 @@ module TradingLogic
         raise 'Missing account' if account_id.to_s.empty?
 
         data = { 'version' => 1, 'account' => Digest::SHA256.hexdigest(account_id),
-                 'phase' => 'armed', 'armed_at' => now.utc.iso8601(6) }
+                 'phase' => 'armed', 'armed_at' => now.utc.iso8601(6), 'history' => [] }
         FileUtils.mkdir_p(File.dirname(@path), mode: 0o700)
         atomic_write(data) { |tmp| File.link(tmp, @path) }
         data
@@ -47,7 +50,49 @@ module TradingLogic
         atomic_write(data) { |tmp| File.rename(tmp, @path) }
       end
 
+      # Переводит завершённую (closed/unfilled) сделку в архив и переводит боевую «Ракету»
+      # обратно в armed на следующий рабочий день (пн–пт по Москве).
+      def rearm_next_day!(data, now)
+        phase = data.fetch('phase')
+        raise 'Cannot rearm active trade' unless %w[closed unfilled].include?(phase)
+        raise 'Cannot rearm on weekend' if Rocket::Clock.weekend?(now)
+
+        last_day = last_activity_day_msk(data)
+        today = Rocket::Clock.day_key(now)
+        raise 'Already acted today' unless last_day && today > last_day
+
+        history = Array(data['history']).dup
+        history << archive_entry(data)
+        rearmed = {
+          'version' => data.fetch('version'),
+          'account' => data.fetch('account'),
+          'phase' => 'armed',
+          'armed_at' => now.utc.iso8601(6),
+          'last_trade_day' => last_day,
+          'history' => history
+        }
+        atomic_write(rearmed) { |tmp| File.rename(tmp, @path) }
+        rearmed
+      end
+
+      def last_activity_day_msk(data)
+        stamps = [data['closed_at'], data['submitted_at'], data['armed_at']].compact
+        days = stamps.filter_map do |s|
+          Rocket::Clock.day_key(Time.iso8601(s))
+        rescue ArgumentError
+          nil
+        end
+        days << data['buy_day_msk'] if data['buy_day_msk']
+        days.max
+      end
+
       private
+
+      def archive_entry(data)
+        data.slice('phase', 'ticker', 'figi', 'lot', 'lots', 'remaining', 'limit', 'cost',
+                   'fill', 'target', 'exit_price', 'buy_day', 'buy_day_msk',
+                   'submitted_at', 'closed_at', 'buy_order', 'sell_order')
+      end
 
       def atomic_write(data)
         tmp = "#{@path}.#{SecureRandom.hex(10)}"

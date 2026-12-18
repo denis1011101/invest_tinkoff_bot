@@ -13,7 +13,10 @@ when [], ['--status']
     puts 'Rocket live disabled'
     exit
   end
-  puts JSON.generate(store.read.slice('phase', 'armed_at', 'ticker', 'lots', 'remaining', 'limit', 'cost', 'fill', 'target', 'submitted_at'))
+  fields = %w[phase armed_at ticker lots remaining limit cost fill target exit_price buy_day_msk submitted_at closed_at]
+  data = store.read
+  summary = data.slice(*fields).merge('history_count' => Array(data['history']).size)
+  puts JSON.generate(summary)
   exit
 when ['--arm-sensitive-once-500'], ['--run'], ['--check']
   # Only the systemd worker may use --run, and only on an explicitly armed ledger.
@@ -36,21 +39,36 @@ def acquire_strategy_lock(lock)
   end
 end
 
+def load_live_signals(data, now_utc)
+  path = TradingLogic::Rocket::SignalLog::LIVE_PATH
+  rows = File.file?(path) ? File.readlines(path).last(44).map { |line| JSON.parse(line) } : []
+  return rows if rows.any? { |r| TradingLogic::RocketLive::Entry.fresh?(r, data, now_utc) }
+
+  puts 'Rocket live armed, waiting for a new sensitive signal'
+  nil
+end
+
 File.open('/tmp/current_strategy.lock', File::RDWR | File::CREAT, 0o600) do |lock|
   acquire_strategy_lock(lock)
   require_relative '../lib/rocket_live/worker'
+  daily_mode = %w[1 true yes on].include?(ENV['ROCKET_LIVE_DAILY'].to_s.strip.downcase)
+  now_utc = Time.now.utc
   rows = []
   if ARGV == ['--run']
     abort 'Live service disabled' unless ENV['ROCKET_LIVE_ONCE'] == 'sensitive-500'
+    exit if TradingLogic::Rocket::Clock.weekend?(now_utc)
+
     data = store.read
-    exit if live::Worker::TERMINAL.include?(data['phase'])
+    if live::Worker::TERMINAL.include?(data['phase'])
+      last_day = store.last_activity_day_msk(data)
+      exit unless daily_mode && last_day && TradingLogic::Rocket::Clock.day_key(now_utc) > last_day
+
+      data = store.rearm_next_day!(data, now_utc)
+      puts "Rocket live rearmed for weekday #{TradingLogic::Rocket::Clock.day_key(now_utc)} (MSK)"
+    end
     if data['phase'] == 'armed'
-      path = TradingLogic::Rocket::SignalLog::LIVE_PATH
-      rows = File.readlines(path).last(44).map { |line| JSON.parse(line) } if File.file?(path)
-      unless rows.any? { |r| live::Entry.fresh?(r, data, Time.now.utc) }
-        puts 'Rocket live armed, waiting for a new sensitive signal'
-        exit
-      end
+      rows = load_live_signals(data, now_utc)
+      exit unless rows
     end
   end
 
@@ -58,7 +76,7 @@ File.open('/tmp/current_strategy.lock', File::RDWR | File::CREAT, 0o600) do |loc
   broker = live::Broker.new(token: ENV.fetch('TINKOFF_TOKEN'), sandbox: false)
   market = TradingLogic::Rocket::MarketData.new(broker)
   if ARGV == ['--run']
-    live::Worker.new(store: store, broker: broker, market: market).run(rows)
+    live::Worker.new(store: store, broker: broker, market: market, daily: daily_mode).run(rows)
   else
     id = broker.account
     abort 'Automatic orders disabled' unless ENV['AUTO_CONFIRM'] == '1' && ENV.fetch('SHADOW_BUYS', '0') == '0'

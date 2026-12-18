@@ -8,18 +8,23 @@ module TradingLogic
       Money = Rocket::Money
       TERMINAL = %w[closed unfilled].freeze
 
-      def initialize(store:, broker:, market:, clock: -> { Time.now.utc })
+      def initialize(store:, broker:, market:, clock: -> { Time.now.utc }, daily: false)
         @store = store
         @broker = broker
         @market = market
         @clock = clock
+        @daily = daily
       end
 
       def run(signals)
+        now = @clock.call
+        return if Rocket::Clock.weekend?(now)
+
         @trade = @store.read
+        maybe_rearm_for_new_day!(now) if @daily && TERMINAL.include?(@trade.fetch('phase'))
         return if TERMINAL.include?(@trade.fetch('phase'))
 
-        fresh = signals.select { |s| Entry.fresh?(s, @trade, @clock.call) } if @trade['phase'] == 'armed'
+        fresh = signals.select { |s| Entry.fresh?(s, @trade, now) } if @trade['phase'] == 'armed'
         return if fresh&.empty?
 
         @id = @broker.account
@@ -37,6 +42,14 @@ module TradingLogic
 
       private
 
+      def maybe_rearm_for_new_day!(now)
+        last_day = @store.last_activity_day_msk(@trade)
+        return unless last_day && Rocket::Clock.day_key(now) > last_day
+
+        @trade = @store.rearm_next_day!(@trade, now)
+        puts "Rocket live rearmed for weekday #{Rocket::Clock.day_key(now)} (MSK)"
+      end
+
       def buy(rows)
         entry = Entry.new(@broker, @id, @market, clock: @clock)
         rows.each do |row|
@@ -47,6 +60,7 @@ module TradingLogic
           end
           @trade.merge!(plan)
           @trade['buy_day'] = @clock.call.utc.strftime('%F')
+          @trade['buy_day_msk'] = Rocket::Clock.day_key(@clock.call)
           submit('buying')
           break
         end
@@ -102,7 +116,7 @@ module TradingLogic
         if buying
           record_buy(result, posted, done)
         else
-          record_sell(status, done)
+          record_sell(status, done, result)
         end
         @store.save!(@trade)
         puts "Rocket live #{@trade['ticker']} #{@trade['phase']} #{status} executed=#{done} remaining=#{@trade['remaining']}"
@@ -121,6 +135,7 @@ module TradingLogic
         @trade['remaining'] = done
         if done.zero?
           @trade['phase'] = 'unfilled'
+          @trade['closed_at'] = @clock.call.utc.iso8601(6)
           return
         end
 
@@ -133,17 +148,28 @@ module TradingLogic
                       'buy_request' => @trade.fetch('request'), 'buy_order' => result.fetch('orderId'))
       end
 
-      def record_sell(status, done)
+      def record_sell(status, done, result = nil)
         # Repost only the unsold balance of a confirmed expired DAY order.
         remaining = @trade.fetch('remaining') - done
         if remaining.zero?
           @trade['phase'] = 'closed'
+          @trade['closed_at'] = @clock.call.utc.iso8601(6)
+          @trade['sell_order'] = @trade['order_id'] if @trade['order_id']
+          @trade['exit_price'] = extract_exit_price(result) || @trade['target']
         elsif status == 'CANCELLED' && Rocket::Clock.msk(@clock.call).to_date > Rocket::Clock.msk(Time.iso8601(@trade.fetch('submitted_at'))).to_date
           @trade['phase'] = 'holding'
         else
           raise 'Exit cancelled or rejected, verify order before resuming'
         end
         @trade['remaining'] = remaining
+      end
+
+      def extract_exit_price(result)
+        return nil unless result.is_a?(Hash)
+
+        quote = result['averagePositionPrice'] || result['executedOrderPrice']
+        price = Money.to_r(quote)
+        Money.dump(price) if price&.positive?
       end
     end
   end

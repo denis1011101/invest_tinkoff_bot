@@ -1,8 +1,8 @@
 [Unit]
-Description=Check the latest Rocket signal and manage the single live trade
+Description=Check the latest Rocket signal and manage live trade on weekdays
 
 [Timer]
-OnCalendar=*-*-* *:*:15
+OnCalendar=Mon..Fri *-*-* *:*:15
 AccuracySec=1s
 Unit=rocket-live.service
 
