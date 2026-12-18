@@ -162,11 +162,25 @@ RSpec.describe TradingLogic::RocketLive do
     expect(requests).to be_empty
   end
 
-  it 'refuses a real purchase when the account cannot cover it' do
+  it 'refuses a real purchase when the account cannot cover even one lot' do
     allow(TradingLogic::StrategyHelpers).to receive(:load_positions_snapshot).and_return({ money: [rub(76)] })
     run_worker
     expect(requests).to be_empty
     expect(store.read['phase']).to eq('armed')
+  end
+
+  it 'shrinks order lots to fit available RUB below the 500 RUB cap instead of skipping' do
+    allow(TradingLogic::StrategyHelpers).to receive(:load_positions_snapshot).and_return({ money: [rub(300)] })
+    allow(client).to receive(:cash_lots).and_return(1)
+    allow(client).to receive(:available_shares).and_return(0, 1)
+    allow(client).to receive(:estimate).with('account', 'F', 1, 241.55r).and_return([241.55r, 0.73r, 242.28r])
+    buy.merge!('lotsRequested' => '1', 'lotsExecuted' => '1')
+    sale.merge!('lotsRequested' => '1', 'lotsExecuted' => '0')
+
+    run_worker
+    expect(requests.size).to eq(2)
+    expect(requests.first).to include(quantity: '1', direction: 'ORDER_DIRECTION_BUY')
+    expect(requests.last).to include(quantity: '1', direction: 'ORDER_DIRECTION_SELL')
   end
 
   it 'ignores margin capacity and refuses an order above cash-only limits' do

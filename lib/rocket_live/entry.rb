@@ -47,11 +47,12 @@ module TradingLogic
         metrics = check_signal(row)
         return unless metrics
 
-        plan = buy_plan(info, metrics)
+        positions = Helpers.load_positions_snapshot(@broker, @id)
+        plan = buy_plan(info, metrics, positions: positions)
         return unless plan
 
         amount = estimated_cost(info, plan)
-        return unless amount && within_limits?(info, plan, amount)
+        return unless amount && within_limits?(info, plan, amount, positions: positions)
         return unless @broker.cash_lots(@id, figi, plan[:limit_buy_price]) >= plan[:lots]
         return unless self.class.fresh?(row, trade, @clock.call) && valid_book(info, metrics, plan)
 
@@ -85,12 +86,30 @@ module TradingLogic
         book
       end
 
-      def buy_plan(info, metrics)
+      def available_budget(positions)
+        return nil unless positions
+
+        free_rub = Money.to_r(Helpers.available_currency_amount(positions, currency: 'rub'))
+        return nil unless free_rub&.positive?
+
+        raw_buf = Money.to_r(ENV.fetch('BUY_CASH_BUFFER_RATE', '0.01'))
+        buffer = raw_buf&.positive? ? raw_buf : 0r
+        cash_cap = Money.floor_to_tick(free_rub / (1r + buffer), Money::KOPECK)
+        max_lot_rub = Money.to_r(ENV.fetch('MAX_LOT_RUB', BUDGET.to_s)) || BUDGET
+        [BUDGET, max_lot_rub, cash_cap].min
+      rescue StandardError
+        nil
+      end
+
+      def buy_plan(info, metrics, positions: nil)
+        budget = available_budget(positions)
+        return unless budget&.positive?
+
         book = valid_book(info, metrics)
         return unless book
 
         plan = Rocket::Model.plan_buy_order(book: book, lot_size: info.lot, tick: info.min_price_increment,
-                                            variant: @variant, remaining_ceiling: BUDGET, config: @config)
+                                            variant: @variant, remaining_ceiling: budget, config: @config)
         plan if plan[:ok]
       end
 
@@ -107,7 +126,7 @@ module TradingLogic
         amount
       end
 
-      def within_limits?(info, plan, amount)
+      def within_limits?(info, plan, amount, positions: nil)
         state = JSON.parse(File.read(MAIN_STATE))
         return false unless main_allows?(state, info, amount)
         return false unless @broker.clear_orders?(@id, info.figi) && @broker.available_shares(@id, info.figi).zero?
@@ -115,7 +134,7 @@ module TradingLogic
         portfolio = Helpers.load_portfolio_snapshot(@broker, @id)
         return false unless portfolio&.positions&.none? { |p| p.figi == info.figi }
 
-        positions = Helpers.load_positions_snapshot(@broker, @id)
+        positions ||= Helpers.load_positions_snapshot(@broker, @id)
         return false unless Helpers.cash_sufficient_for_buy?(@broker, @id, planned_buy_value: amount, positions: positions)
 
         shares = Money.to_r(portfolio.total_amount_shares)
