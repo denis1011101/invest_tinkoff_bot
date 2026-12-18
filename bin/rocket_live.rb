@@ -21,8 +21,23 @@ else
   abort 'Usage: rocket_live.rb [--status|--check|--arm-sensitive-once-500|--run]'
 end
 
+def acquire_strategy_lock(lock)
+  # The main scan often lasts past second 15. Give it priority and leave
+  # time for a fresh book and broker checks before the service timeout.
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 15
+  until lock.flock(File::LOCK_EX | File::LOCK_NB)
+    if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+      abort 'Main strategy busy' unless ARGV == ['--run']
+
+      puts 'Rocket live skipped, main strategy busy'
+      exit
+    end
+    sleep 0.25
+  end
+end
+
 File.open('/tmp/current_strategy.lock', File::RDWR | File::CREAT, 0o600) do |lock|
-  abort 'Main strategy busy' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+  acquire_strategy_lock(lock)
   require_relative '../lib/rocket_live/worker'
   rows = []
   if ARGV == ['--run']
